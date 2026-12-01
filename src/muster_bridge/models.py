@@ -163,6 +163,13 @@ class LayoutStatus(BaseModel):
     word: str = Field(..., description='The status as a word in the Route\'s language, "Firing".')
 
 
+class LayoutBlock(StrEnum):
+    LayoutBlockFields = "fields"
+    LayoutBlockText = "text"
+    LayoutBlockLabels = "labels"
+    LayoutBlockAlerts = "alerts"
+
+
 class LayoutField(BaseModel):
     name: str
     value: str
@@ -469,7 +476,7 @@ class Capabilities(BaseModel):
     )
     group_mentions: bool | None = Field(
         default=None,
-        description="The bridge renders a group mention that Muster sends as a `mentions` entry of the kind `group`; the Team mentions and group entries of a Destination need it. Missing or false, Muster offers no group mention for the bridge's Connections.",
+        description="The bridge renders a group mention that Muster sends as a `mentions` entry of the kind `group`; the Team mentions and group entries of a Destination, and the `mention \"group\"` tokens of a template, need it. Missing or false, Muster offers no group mention for the bridge's Connections and sends none for a template's token.",
     )
     everyone_mentions: list[CapabilitiesEveryoneMention] | None = Field(
         default=None,
@@ -578,8 +585,15 @@ class Layout(BaseModel):
     )
     title: str = Field(..., description="The Alert Group's title without the number.")
     status: LayoutStatus
+    order: list[LayoutBlock] | None = Field(
+        default=None,
+        description="The four movable blocks of the message in the order of the Route's message layout, each once: `fields`,\n`text` (the summary and the description), `labels` and `alerts`. A hidden block keeps its place in `order`\nand is empty in `layout`: an empty `fields` or `labels`, an empty `summary` and `description`, or a null\n`alerts`. A bridge that renders `layout` natively lays the blocks out in this order between the title with\nthe status and the notices; a bridge that ignores `order` keeps its own order. The title with the status,\nthe notices, the people, the buttons and the links are not in it: they never move. Muster sends `order`\nwith every `layout`, Muster's default order `fields`, `text`, `labels`, `alerts` included; a `layout`\nwithout it, from an earlier version of Muster, is in that default order.",
+        max_length=4,
+        min_length=4,
+    )
     fields: list[LayoutField] = Field(
-        ..., description="Severity, Route, Teams (left out when the Alert Group has none) and Started, in order."
+        ...,
+        description="The fields of the Route's message layout, in its order, each as its name and its value; by default Severity, Route, Teams (left out when the Alert Group has none) and Started. A label shown as a field has the label's name and its value, \"3 values\" in the Route's language when its values differ among the firing Alerts, and is left out when no Alert has it.",
     )
     summary: str = Field(
         ..., description="The Alert Group's summary; empty when there is none, or when shortening removed it."

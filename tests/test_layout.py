@@ -13,6 +13,7 @@ from muster_bridge import (
     Layout,
     LayoutAlerts,
     LayoutAlertValue,
+    LayoutBlock,
     LayoutField,
     LayoutLabel,
     LayoutLink,
@@ -31,6 +32,7 @@ LAYOUT: dict[str, Any] = {
     "number": 42,
     "title": "HighErrorRate",
     "status": {"key": "firing", "word": "Firing"},
+    "order": ["fields", "text", "labels", "alerts"],
     "fields": [
         {"name": "Severity", "value": "critical"},
         {"name": "Route", "value": "payments"},
@@ -53,6 +55,9 @@ LAYOUT: dict[str, Any] = {
     ],
 }
 """The layout of the examples of api/bridge.yaml, with an Owner who is mentioned and Alerts that are not all listed."""
+
+EARLIER_LAYOUT = {k: v for k, v in LAYOUT.items() if k != "order"}
+"""LAYOUT as an earlier version of Muster sent it, without order."""
 
 MENTION = ',"mentions":[{"ref":"m1","external_id":"u-alice","display_name":"Alice Smith"}]'
 
@@ -148,6 +153,104 @@ async def test_a_bridge_renders_the_layout_and_the_body_when_there_is_none(make_
     assert rendered[0] == RENDERED
     assert rendered[1] == "b"
     assert rendered[2] == RENDERED.replace("Owner: <@u-alice>", "Owner: Alice Smith")
+
+
+def test_the_order_of_a_layout_is_none_when_muster_sends_none() -> None:
+    assert not Layout.model_fields["order"].is_required()
+    assert Layout.model_validate(EARLIER_LAYOUT).order is None
+    assert Layout.model_validate(LAYOUT).order == [
+        LayoutBlock.LayoutBlockFields,
+        LayoutBlock.LayoutBlockText,
+        LayoutBlock.LayoutBlockLabels,
+        LayoutBlock.LayoutBlockAlerts,
+    ]
+
+
+HEAD = ["<b>Firing</b> #42 HighErrorRate"]
+FIELDS = ["Severity: critical", "Route: payments", "Started: 2026-10-09 14:03 UTC"]
+TEXT = ["Error rate above 5 %"]
+LABELS = ["namespace: payments", "pod: 3 values"]
+ALERTS = ["pod: api-7f9c, <s>api-5d2a</s> and 7 more"]
+TAIL = [
+    "Reopened \u00d72",
+    "Owner: <@u-alice>",
+    '<a href="https://muster.example.org/alert-groups/AGK7M3QX9P2RTA">Open in Muster</a>',
+    '<a href="https://wiki.example.org/runbooks/höhe">Runbook</a>',
+]
+HIDDEN: dict[str, dict[str, Any]] = {
+    "fields": {"fields": []},
+    "text": {"summary": "", "description": ""},
+    "labels": {"labels": []},
+    "alerts": {"alerts": None},
+}
+"""How a Route that hides a block sends it: empty, while the block keeps its place in order."""
+
+
+@pytest.mark.parametrize(
+    ("order", "hidden", "expected"),
+    [
+        (["alerts", "labels", "text", "fields"], [], ALERTS + LABELS + TEXT + FIELDS),
+        (["alerts", "text", "fields", "labels"], ["text", "labels"], ALERTS + FIELDS),
+        (["labels", "fields", "alerts", "text"], ["fields"], LABELS + ALERTS + TEXT),
+        (["fields", "alerts", "text", "labels"], ["alerts"], FIELDS + TEXT + LABELS),
+        (["fields", "text", "labels", "alerts"], [], FIELDS + TEXT + LABELS + ALERTS),
+        (None, [], FIELDS + TEXT + LABELS + ALERTS),
+        (None, ["text"], FIELDS + LABELS + ALERTS),
+    ],
+    ids=[
+        "alerts first",
+        "text hidden in the middle",
+        "fields hidden in the middle",
+        "alerts hidden in the middle",
+        "the default order",
+        "no order: the bridge's own",
+        "no order, text empty",
+    ],
+)
+async def test_the_example_lays_the_blocks_out_in_order_and_skips_an_empty_one(
+    make_bridge: MakeBridge, order: list[str] | None, hidden: list[str], expected: list[str]
+) -> None:
+    render = readme_render()
+    rendered: list[str] = []
+
+    async def post(_: str, message: MessageInput) -> MessagePosted:
+        rendered.append(render(message))
+        return MessagePosted(message_id="m1")
+
+    async def edit(_: str, __: str, content: MessageContent) -> MessageEdited:
+        rendered.append(render(content))
+        return MessageEdited()
+
+    messenger = FakeMessenger()
+    messenger.post = post
+    messenger.edit = edit
+    bridge = await make_bridge(messenger=messenger)
+    layout: dict[str, Any] = dict(EARLIER_LAYOUT if order is None else {**LAYOUT, "order": order})
+    for block in hidden:
+        layout.update(HIDDEN[block])
+    request = with_layout(POST_BODY.replace(',"mentions":[]', MENTION), layout)
+    assert (await bridge.call("POST", "/v1/messages", key="k1", body=request)).status_code == 201
+    assert (await bridge.call("PATCH", "/v1/messages/m1", body=with_layout(EDIT_BODY, layout))).status_code == 200
+    assert rendered[0] == "\n".join(HEAD + expected + TAIL)
+    assert rendered[1] == rendered[0].replace("Owner: <@u-alice>", "Owner: Alice Smith")
+
+
+def test_the_example_lays_alerts_first_out_as_this_text() -> None:
+    layout = {**LAYOUT, "order": ["alerts", "text", "fields", "labels"], "summary": "", "labels": []}
+    message = MessageInput.model_validate_json(with_layout(POST_BODY.replace(',"mentions":[]', MENTION), layout))
+    assert readme_render()(message) == "\n".join(
+        [
+            "<b>Firing</b> #42 HighErrorRate",
+            "pod: api-7f9c, <s>api-5d2a</s> and 7 more",
+            "Severity: critical",
+            "Route: payments",
+            "Started: 2026-10-09 14:03 UTC",
+            "Reopened \u00d72",
+            "Owner: <@u-alice>",
+            '<a href="https://muster.example.org/alert-groups/AGK7M3QX9P2RTA">Open in Muster</a>',
+            '<a href="https://wiki.example.org/runbooks/höhe">Runbook</a>',
+        ]
+    )
 
 
 def test_the_example_counts_more_alerts_from_the_total_and_marks_a_test() -> None:

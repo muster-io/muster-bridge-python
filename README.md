@@ -158,7 +158,7 @@ reach Muster late.
    `ConfigError` for a configuration whose features lack their methods, or whose `info` would not match the protocol,
    naming every reason. The library validates every request against the models generated from the protocol before it
    calls a method, and every answer before it sends it. A `layout` that does not match the protocol — a `status.key` Muster adds later, a missing `ref`, a `null` where the
-   protocol allows only an absent field — does not refuse the message: the library drops it, so that `message.layout` is
+   protocol allows only an absent field, an `order` with a block Muster adds later — does not refuse the message: the library drops it, so that `message.layout` is
    `None` and the bridge renders `body`, and logs one warning with the place and the reason, never the message's text.
    An error anywhere else is still answered as `invalid`. The library reads a request of at most 4 MiB.
 2. Answer the messenger's failures by raising `Transient`, `RateLimited` (with the wait `retry_after` in seconds, which
@@ -314,10 +314,28 @@ Route renders — is rendered from `body`, so `layout` is `None` and the bridge 
 as the first of its `notices`. `LayoutLink.url` is a `str`, as Muster sends it, and may be an IRI. The Owner carries the
 `ref` of its entry in `message.mentions` when the message mentions them, and `None` in an edit.
 
+`layout.order` names the four movable blocks of the message, the members of `LayoutBlock` — `fields`, `text` (the
+summary and the description), `labels` and `alerts` — in the order of the Route's message layout, each once. A block
+that the Route hides keeps its place in `order` and is empty in `layout`: empty `fields` or `labels`, an empty `summary`
+and `description`, or `alerts` `None`. A bridge that renders `layout` natively follows `order`, skipping an empty block;
+one that ignores `order` keeps its own order. The title with the status, the notices, the people and the links are not
+in `order`: they never move. `order` is `None` when Muster sends none, and a `layout` without it, from an earlier
+version of Muster, is in the order `fields`, `text`, `labels`, `alerts`. An `order` that names another block, or not
+each of the four once, does not match the protocol, so the library drops the whole `layout` and the bridge renders
+`body`. The example lays the blocks out in `order`, and in its own order when `order` is `None`.
+
 ```python
 from html import escape
 
-from muster_bridge import LayoutPerson, MessageContent, MessageInput, MessageKind
+from muster_bridge import LayoutBlock, LayoutPerson, MessageContent, MessageInput, MessageKind
+
+OWN_ORDER = (
+    LayoutBlock.LayoutBlockFields,
+    LayoutBlock.LayoutBlockText,
+    LayoutBlock.LayoutBlockLabels,
+    LayoutBlock.LayoutBlockAlerts,
+)
+"""This bridge's own order of the movable blocks, for a layout without order: the one an earlier Muster sent."""
 
 
 def render(message: MessageContent | MessageInput) -> str:
@@ -335,13 +353,19 @@ def render(message: MessageContent | MessageInput) -> str:
     lines = [escape(layout.notices[0])] if is_test and layout.notices else []
     notices = layout.notices[len(lines) :]
     lines.append(f"<b>{escape(layout.status.word)}</b> #{layout.number} {escape(layout.title)}")
-    lines += [f"{escape(f.name)}: {escape(f.value)}" for f in layout.fields]
-    lines += [escape(text) for text in (layout.summary, layout.description) if text]
-    lines += [f"{escape(label.key)}: {escape(label.value)}" for label in layout.labels]
+    alerts = []
     if layout.alerts:
         shown = ", ".join(f"<s>{escape(v.value)}</s>" if v.resolved else escape(v.value) for v in layout.alerts.values)
         more = layout.alerts.total - len(layout.alerts.values)
-        lines.append(f"{escape(layout.alerts.label)}: {shown}" + (f" and {more} more" if more > 0 else ""))
+        alerts.append(f"{escape(layout.alerts.label)}: {shown}" + (f" and {more} more" if more > 0 else ""))
+    blocks = {
+        LayoutBlock.LayoutBlockFields: [f"{escape(f.name)}: {escape(f.value)}" for f in layout.fields],
+        LayoutBlock.LayoutBlockText: [escape(text) for text in (layout.summary, layout.description) if text],
+        LayoutBlock.LayoutBlockLabels: [f"{escape(label.key)}: {escape(label.value)}" for label in layout.labels],
+        LayoutBlock.LayoutBlockAlerts: alerts,
+    }
+    for block in layout.order or OWN_ORDER:  # a hidden block is empty and adds no line
+        lines += blocks[block]
     lines += [escape(notice) for notice in notices]
     if layout.assignees:
         lines.append("Paged: " + ", ".join(person(who) for who in layout.assignees))

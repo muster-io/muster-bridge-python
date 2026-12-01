@@ -833,8 +833,9 @@ components:
         group_mentions:
           type: boolean
           description: The bridge renders a group mention that Muster sends as a `mentions` entry of the kind `group`;
-            the Team mentions and group entries of a Destination need it. Missing or false, Muster offers no group
-            mention for the bridge's Connections.
+            the Team mentions and group entries of a Destination, and the `mention "group"` tokens of a template, need
+            it. Missing or false, Muster offers no group mention for the bridge's Connections and sends none for a
+            template's token.
         everyone_mentions:
           type: array
           description: The mentions of everyone in the chat that the bridge's messenger has, by their symbolic names.
@@ -930,7 +931,8 @@ components:
         places: a person (`kind` `user`, the default), a group of the messenger (`group`), or everyone in the chat
         (`everyone`). Muster sends `group` only while its copy of the bridge''s `info`, at most `bridge.info_max_age`
         (10 minutes) old, declares `group_mentions`, and `everyone` only with a symbolic name that copy lists in
-        `everyone_mentions`; it sends a person without `kind`.'
+        `everyone_mentions`; it sends a person without `kind`. A `group` entry comes from a Team mention, a group entry
+        of a Destination or a `mention "group"` token of a template; the token keeps its place in the body as text.'
       required:
       - ref
       - external_id
@@ -1043,7 +1045,8 @@ components:
       type: object
       description: |-
         The content of a Root message or a test message as structured data, for a bridge that renders it natively
-        instead of rendering `body`: the same content in the same order, without the buttons, which stay in `buttons`.
+        instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
+        buttons, which stay in `buttons`.
         Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
         or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
         A test message has the mark of a test as its first notice, as `body` has it first.
@@ -1074,9 +1077,28 @@ components:
           description: The Alert Group's title without the number.
         status:
           $ref: '#/components/schemas/LayoutStatus'
+        order:
+          type: array
+          description: |-
+            The four movable blocks of the message in the order of the Route's message layout, each once: `fields`,
+            `text` (the summary and the description), `labels` and `alerts`. A hidden block keeps its place in `order`
+            and is empty in `layout`: an empty `fields` or `labels`, an empty `summary` and `description`, or a null
+            `alerts`. A bridge that renders `layout` natively lays the blocks out in this order between the title with
+            the status and the notices; a bridge that ignores `order` keeps its own order. The title with the status,
+            the notices, the people, the buttons and the links are not in it: they never move. Muster sends `order`
+            with every `layout`, Muster's default order `fields`, `text`, `labels`, `alerts` included; a `layout`
+            without it, from an earlier version of Muster, is in that default order.
+          minItems: 4
+          maxItems: 4
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/LayoutBlock'
         fields:
           type: array
-          description: Severity, Route, Teams (left out when the Alert Group has none) and Started, in order.
+          description: The fields of the Route's message layout, in its order, each as its name and its value; by
+            default Severity, Route, Teams (left out when the Alert Group has none) and Started. A label shown as a
+            field has the label's name and its value, "3 values" in the Route's language when its values differ among
+            the firing Alerts, and is left out when no Alert has it.
           items:
             $ref: '#/components/schemas/LayoutField'
         summary:
@@ -1139,6 +1161,20 @@ components:
         word:
           type: string
           description: The status as a word in the Route's language, "Firing".
+    LayoutBlock:
+      type: string
+      description: A movable block of a Root message — the fields, the text (the summary and the description), the key
+        labels or the Alerts.
+      enum:
+      - fields
+      - text
+      - labels
+      - alerts
+      x-enum-varnames:
+      - LayoutBlockFields
+      - LayoutBlockText
+      - LayoutBlockLabels
+      - LayoutBlockAlerts
     LayoutField:
       type: object
       required:
@@ -1289,6 +1325,11 @@ components:
           status:
             key: firing
             word: Firing
+          order:
+          - fields
+          - text
+          - labels
+          - alerts
           fields:
           - name: Severity
             value: critical

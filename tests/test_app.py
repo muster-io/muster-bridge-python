@@ -34,7 +34,7 @@ from conftest import (
 )
 from starlette.applications import Starlette
 from starlette.routing import Mount
-from test_layout import LAYOUT, with_layout
+from test_layout import EARLIER_LAYOUT, LAYOUT, with_layout
 
 from muster_bridge import (
     AnswerShownShownAs,
@@ -44,6 +44,7 @@ from muster_bridge import (
     DirectMessageSent,
     KeyClaim,
     KeyState,
+    LayoutBlock,
     MessageContent,
     MessageEdited,
     MessagePosted,
@@ -990,6 +991,81 @@ async def test_the_messenger_gets_the_layout_that_muster_sent_and_none_without_i
         assert (await bridge.call(method, path, key=key and "k2", body=with_layout(plain))).is_success
     got = [cast(MessageContent, call.payload).layout for call in bridge.messenger.calls]
     assert [layout and layout.model_dump(mode="json") for layout in got] == [None, LAYOUT, None, LAYOUT]
+
+
+async def test_the_messenger_gets_the_order_that_muster_sent_and_none_without_it(bridge: Harness) -> None:
+    # The Alert list first, the text in the middle and the key labels last both hidden: each keeps its place in order.
+    ordered = {**LAYOUT, "order": ["alerts", "text", "fields", "labels"], "summary": "", "labels": []}
+    for method, path, key, plain in (
+        ("POST", "/v1/messages", "k1", POST_BODY),
+        ("PATCH", "/v1/messages/m1", None, EDIT_BODY),
+    ):
+        assert (await bridge.call(method, path, key=key, body=with_layout(plain, ordered))).is_success
+        assert (await bridge.call(method, path, key=key and "k2", body=with_layout(plain, EARLIER_LAYOUT))).is_success
+    calls = bridge.messenger.calls
+    assert [call.method for call in calls] == ["post_message", "post_message", "edit_message", "edit_message"]
+    layouts = [cast(MessageContent, call.payload).layout for call in calls]
+    for layout in layouts[0::2]:
+        assert layout is not None
+        assert layout.order == [
+            LayoutBlock.LayoutBlockAlerts,
+            LayoutBlock.LayoutBlockText,
+            LayoutBlock.LayoutBlockFields,
+            LayoutBlock.LayoutBlockLabels,
+        ]
+        assert layout.model_dump(mode="json") == ordered
+    for layout in layouts[1::2]:
+        assert layout is not None
+        assert layout.order is None
+        assert "order" not in layout.model_fields_set
+        assert layout.model_dump(mode="json", exclude_none=True) == EARLIER_LAYOUT
+
+
+@pytest.mark.parametrize(
+    ("order", "where"),
+    [
+        ('["alerts","text","fields","notes"]', "/layout/order/3"),
+        ('["Alerts","text","fields","labels"]', "/layout/order/0"),
+        ('["alerts","text","fields"]', "/layout/order"),
+        ('["alerts","text","fields","labels","alerts"]', "/layout/order"),
+        ('["alerts","text","text","labels"]', "/layout/order: the items are not unique"),
+        ("[]", "/layout/order"),
+        ("null", "/layout/order: must be absent, not null"),
+        ('"alerts"', "/layout/order"),
+    ],
+    ids=[
+        "unknown block",
+        "block of another case",
+        "three blocks",
+        "five blocks",
+        "block twice",
+        "empty",
+        "null",
+        "text",
+    ],
+)
+async def test_a_layout_whose_order_does_not_match_never_reaches_the_messenger(
+    bridge: Harness, caplog: pytest.LogCaptureFixture, order: str, where: str
+) -> None:
+    layout = json.dumps({**LAYOUT, "order": "ORDER"}).replace('"ORDER"', order)
+    for method, path, key, plain in (
+        ("POST", "/v1/messages", "k1", POST_BODY),
+        ("PATCH", "/v1/messages/m1", None, EDIT_BODY),
+    ):
+        caplog.clear()
+        response = await bridge.call(method, path, key=key, body=with_layout(plain, layout))
+        assert response.is_success, response.text
+        payload = bridge.messenger.calls[-1].payload
+        assert isinstance(payload, MessageContent)
+        assert payload.layout is None
+        assert payload.body == "b"
+        warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == 1
+        assert "layout of a message was dropped" in warnings[0]
+        assert where in warnings[0]
+        for content in ("HighErrorRate", "Error rate above 5", "Alice Smith", "payments"):
+            assert content not in warnings[0]
+    assert len(bridge.messenger.calls) == 2
 
 
 KIND_MENTIONS = [
