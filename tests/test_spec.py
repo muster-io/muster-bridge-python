@@ -5,7 +5,7 @@ import json
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import httpx
@@ -40,9 +40,9 @@ from conftest import (
 from openapi_core import Config, OpenAPI
 from openapi_core.datatypes import RequestParameters
 from openapi_core.testing import MockRequest, MockResponse
-from openapi_core.validation.request.exceptions import MissingRequiredParameter
+from openapi_core.validation.request.exceptions import InvalidRequestBody, MissingRequiredParameter
 from openapi_core.validation.response.exceptions import InvalidData
-from test_layout import with_layout
+from test_layout import LAYOUT, with_layout
 
 from muster_bridge import (
     ButtonStyle,
@@ -54,7 +54,9 @@ from muster_bridge import (
     Invalid,
     KeyClaim,
     KeyState,
+    LayoutBlock,
     Limits,
+    MessageContent,
     Person,
     RateLimited,
 )
@@ -186,6 +188,16 @@ MENTIONS = [
 ]
 BAD_KIND = {"ref": "m5", "kind": "team", "external_id": "x", "display_name": "x"}
 
+
+def with_order(order: str) -> str:
+    """Return LAYOUT as JSON with order, given as JSON."""
+    return json.dumps({**LAYOUT, "order": "ORDER"}).replace('"ORDER"', order)
+
+
+ALERTS_FIRST = {**LAYOUT, "order": ["alerts", "fields", "text", "labels"]}
+UNKNOWN_BLOCK_POST = with_layout(POST_BODY, with_order('["alerts","fields","text","notes"]'))
+UNKNOWN_BLOCK_EDIT = with_layout(EDIT_BODY, with_order('["fields","text","labels","buttons"]'))
+
 EXCHANGES = [
     Exchange("getInfo", "200", "GET", "/v1/info", 200),
     Exchange("getInfo", "401", "GET", "/v1/info", 401, token="wrong"),
@@ -193,6 +205,10 @@ EXCHANGES = [
     Exchange("postMessage", "201 replayed", "POST", POST, 201, POST_BODY, setup=replay(POST, POST_BODY)),
     Exchange("postMessage", "201 layout", "POST", POST, 201, with_layout(POST_BODY)),
     Exchange("postMessage", "201 layout dropped", "POST", POST, 201, with_layout(POST_BODY, "{}"), invalid=True),
+    Exchange("postMessage", "201 layout with order", "POST", POST, 201, with_layout(POST_BODY, ALERTS_FIRST)),
+    Exchange(
+        "postMessage", "201 layout with an unknown block dropped", "POST", POST, 201, UNKNOWN_BLOCK_POST, invalid=True
+    ),
     Exchange("postMessage", "201 mentions of every kind", "POST", POST, 201, with_mentions(POST_BODY, MENTIONS)),
     Exchange("postMessage", "400 unknown kind", "POST", POST, 400, with_mentions(POST_BODY, [BAD_KIND]), invalid=True),
     Exchange("postMessage", "400 spec", "POST", POST, 400, "{}", invalid=True),
@@ -206,6 +222,10 @@ EXCHANGES = [
     Exchange("editMessage", "200", "PATCH", EDIT, 200, EDIT_BODY),
     Exchange("editMessage", "200 layout", "PATCH", EDIT, 200, with_layout(EDIT_BODY)),
     Exchange("editMessage", "200 layout dropped", "PATCH", EDIT, 200, with_layout(EDIT_BODY, "{}"), invalid=True),
+    Exchange("editMessage", "200 layout with order", "PATCH", EDIT, 200, with_layout(EDIT_BODY, ALERTS_FIRST)),
+    Exchange(
+        "editMessage", "200 layout with an unknown block dropped", "PATCH", EDIT, 200, UNKNOWN_BLOCK_EDIT, invalid=True
+    ),
     Exchange("editMessage", "400", "PATCH", EDIT, 400, '{"status":"x"}', invalid=True),
     Exchange("editMessage", "401", "PATCH", EDIT, 401, EDIT_BODY, token="wrong"),
     Exchange("editMessage", "403", "PATCH", EDIT, 403, EDIT_BODY, error=forbidden),
@@ -363,6 +383,60 @@ async def test_requests_and_answers_match_the_specification(make_bridge: MakeBri
     response = await bridge.call(exchange.method, exchange.path, token=exchange.token, key=key, body=exchange.body)
     assert response.status_code == exchange.status, response.text
     check_exchange(exchange.op, response, valid_request=not exchange.invalid and exchange.token == TOKEN_MAIN)
+
+
+def test_the_blocks_of_an_order_are_those_of_the_copy() -> None:
+    assert DOCUMENT["components"]["schemas"]["LayoutBlock"]["enum"] == [block.value for block in LayoutBlock]
+    assert [block.value for block in LayoutBlock] == ["fields", "text", "labels", "alerts"]
+
+
+@pytest.mark.parametrize(
+    ("order", "valid"),
+    [
+        ('["fields","text","labels","alerts"]', True),
+        ('["alerts","fields","text","labels"]', True),
+        ('["labels","alerts","text","fields"]', True),
+        ('["alerts","fields","text","notes"]', False),
+        ('["Alerts","fields","text","labels"]', False),
+        ('["alerts","fields","text"]', False),
+        ('["alerts","fields","text","labels","alerts"]', False),
+        ('["alerts","fields","text","text"]', False),
+        ("[]", False),
+        ("null", False),
+    ],
+    ids=[
+        "default",
+        "alerts first",
+        "reversed",
+        "unknown block",
+        "block of another case",
+        "three blocks",
+        "five blocks",
+        "block twice",
+        "empty",
+        "null",
+    ],
+)
+async def test_the_copy_takes_an_order_of_the_four_blocks_and_the_library_drops_any_other(
+    bridge: Harness, order: str, *, valid: bool
+) -> None:
+    layout = with_order(order)
+    for op, method, path, key, plain in (
+        ("postMessage", "POST", POST, "k1", POST_BODY),
+        ("editMessage", "PATCH", EDIT, None, EDIT_BODY),
+    ):
+        response = await bridge.call(method, path, key=key, body=with_layout(plain, layout))
+        assert response.is_success, response.text
+        received = cast("MessageContent", bridge.messenger.calls[-1].payload).layout
+        if valid:
+            check_exchange(op, response, valid_request=True)
+            assert received is not None
+            assert [block.value for block in received.order or []] == json.loads(order)
+        else:
+            with pytest.raises(InvalidRequestBody):
+                check_exchange(op, response, valid_request=True)
+            check_exchange(op, response, valid_request=False)
+            assert received is None
 
 
 async def test_info_claims_no_role_and_notifications_are_refused_by_a_messenger(make_bridge: MakeBridge) -> None:

@@ -265,8 +265,8 @@ class _Call:
             pointer = json_pointer(first["loc"])
             where = f"body {pointer}" if pointer else "body"
             raise _Refusal("invalid", f"{_MISMATCH}{where}: {first['msg']}.") from None
-        if isinstance(parsed, MessageContent) and (null_at := null_layout_field(parsed)):
-            self._drop_layout(parsed, null_at, log)
+        if isinstance(parsed, MessageContent) and (mismatch := layout_mismatch(parsed)):
+            self._drop_layout(parsed, mismatch, log)
         return parsed
 
     def _drop_layout(self, message: BaseModel, reason: str, log: logging.Logger | None) -> None:
@@ -284,16 +284,21 @@ class _Call:
             )
 
 
-def null_layout_field(message: MessageContent) -> str | None:
-    """Return where the layout of a message holds a null that the specification allows only as absent, or None.
+def layout_mismatch(message: MessageContent) -> str | None:
+    """Return where and why the layout of a message breaks a rule of the specification that the models do not check.
 
-    The models give an absent field and a null one the same value; the fields set tell them apart.
+    The models give an absent field and a null one the same value, which the fields set tell apart, and take the
+    blocks of an order more than once, which uniqueItems forbids.
     """
     if "layout" in message.model_fields_set and message.layout is None:
         return "/layout: must be absent, not null"
     layout = message.layout
     if layout is None:
         return None
+    if "order" in layout.model_fields_set and layout.order is None:
+        return "/layout/order: must be absent, not null"
+    if layout.order is not None and len(set(layout.order)) != len(layout.order):
+        return "/layout/order: the items are not unique"
     people = [("owner", layout.owner), *((f"assignees/{i}", who) for i, who in enumerate(layout.assignees))]
     for where, who in people:
         if who is not None and "team" in who.model_fields_set and who.team is None:
