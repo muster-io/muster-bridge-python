@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright The Muster Authors
 
-"""A bridge whose messenger lives in memory and writes everything the bot posts to its log.
+"""A bridge whose messenger lives in memory and logs channel messages and Account link codes.
 
 Muster, muster bridge check or a person with curl can try the Bridge protocol with it, without a real messenger:
 
@@ -9,7 +9,7 @@ Muster, muster bridge check or a person with curl can try the Bridge protocol wi
     python examples/memory_bridge.py --token-file /tmp/bt
 
 It offers every feature, or with BRIDGE_FEATURES only those it lists, comma-separated: buttons, thread_messages,
-direct_messages (which also turns on user_lookup login), private_answers, native_mentions, group_mentions,
+direct_messages (including Pages and user_lookup login), private_answers, native_mentions, group_mentions,
 everyone_mentions (channel and here), quiet_messages, status_color, deletion_events and delete. Outside the protocol it
 serves POST /demo/press {"message_id", "user"}, which presses the first button of the message as the person with that
 login. Unlike the protocol, which needs the token, it has no authentication of its own: the example listens on
@@ -51,6 +51,7 @@ from muster_bridge import (
     Config,
     DirectMessageInput,
     DirectMessageSent,
+    EditDirectMessageInput,
     Forbidden,
     Gone,
     Limits,
@@ -152,7 +153,7 @@ def capabilities(on: set[str]) -> Capabilities:
         if "buttons" in on
         else None,
         thread_messages=CapabilitiesThreadMessages.all if "thread_messages" in on else None,
-        direct_messages=CapabilitiesDirectMessages(bot_can_start=True) if "direct_messages" in on else None,
+        direct_messages=CapabilitiesDirectMessages(bot_can_start=True, pages=True) if "direct_messages" in on else None,
         private_answers=[CapabilitiesPrivateAnswer.ephemeral] if "private_answers" in on else None,
         native_mentions=True if "native_mentions" in on else None,
         group_mentions=True if "group_mentions" in on else None,
@@ -178,11 +179,9 @@ class Message:
 
 @dataclass
 class MemoryChat:
-    """The in-memory messenger: a Messenger, a UserFinder, a DirectMessenger and a Deleter.
+    """A messenger that also implements UserFinder, DirectMessenger, DirectMessageEditor and Deleter.
 
-    Every message it keeps is also written to the log, which stands in for the messenger's screen. Its ids start with a
-    prefix that is random for each start, so that a restarted example never hands out an id that Muster still holds
-    for a message of the previous run.
+    Pages and their answers stay separate from channel messages. A random prefix keeps ids unique across restarts.
     """
 
     channels: set[str]
@@ -193,6 +192,8 @@ class MemoryChat:
     everyone: bool = False
     id_prefix: str = field(default_factory=lambda: secrets.token_hex(3))
     messages: dict[str, Message] = field(default_factory=dict)
+    pages: dict[str, DirectMessageInput] = field(default_factory=dict)
+    latest_page_answer: dict[str, str] = field(default_factory=dict)
     last: int = 0
     last_dm: int = 0
 
@@ -255,7 +256,10 @@ class MemoryChat:
         return channel_id
 
     async def answer_event(self, bot: str, event: ReportedEvent, text: str) -> AnswerShownShownAs:
-        """Show the answer: directly for an account link, privately for a press when private answers are on."""
+        """Show the answer to the person who pressed. Keep answers to Pages private even without pop-ups."""
+        if event.direct_chat_id is not None:
+            self.latest_page_answer[event.user.external_id] = text
+            return AnswerShownShownAs.ephemeral if self.private else AnswerShownShownAs.direct
         shown = AnswerShownShownAs.thread
         if event.type == "account_link":
             shown = AnswerShownShownAs.direct
@@ -281,9 +285,19 @@ class MemoryChat:
     async def send_direct_message(self, bot: str, message: DirectMessageInput) -> DirectMessageSent:
         """Send a direct message to one of the people."""
         if message.user_external_id not in self.people:
+            if message.layout is not None:
+                raise Forbidden("Unknown person.", reason="account_unavailable")
             raise Forbidden("This person cannot receive a message from the bot.")
         self.last_dm += 1
         message_id = f"{self.id_prefix}-d{self.last_dm}"
+        if message.layout is not None:
+            self.pages[message_id] = message
+            log.info(
+                "direct message sent: layout=true status=%s buttons=%d",
+                message.layout.status.key.value,
+                len(message.buttons or []),
+            )
+            return DirectMessageSent(message_id=message_id, chat_id=direct_chat(message.user_external_id))
         # The log is the person's screen here, so the body is logged: it carries the Account link code that the person
         # must see. A real bridge never logs the body of a direct message; it may hold such a code or another secret.
         log.info(
@@ -294,6 +308,14 @@ class MemoryChat:
             message.body,
         )
         return DirectMessageSent(message_id=message_id)
+
+    async def edit_direct_message(self, bot: str, message_id: str, message: EditDirectMessageInput) -> None:
+        """Update the Page in place and remove its buttons without notifying the person."""
+        page = self.pages.get(message_id)
+        if page is None or direct_chat(page.user_external_id) != message.chat_id:
+            raise Gone("No Page has this id in this chat.")
+        page.body, page.layout, page.buttons = message.body, message.layout, None
+        log.info("direct message edited: layout=true status=%s buttons=0", message.layout.status.key.value)
 
     async def delete_message(self, bot: str, message_id: str) -> None:
         """Delete a message of the bot."""
@@ -318,19 +340,28 @@ class MemoryChat:
         if person is None:
             return PlainTextResponse(f"no person has the login {json.dumps(login)}", HTTPStatus.BAD_REQUEST)
         message = self.messages.get(message_id)
-        if message is None or message.deleted or not message.buttons:
+        page = self.pages.get(message_id)
+        if page and page.user_external_id == person.external_id and page.buttons:
+            button = page.buttons[0]
+            chat_id, channel = direct_chat(person.external_id), None
+        elif message and not message.deleted and message.buttons:
+            button = message.buttons[0]
+            chat_id, channel = None, message.channel
+        else:
             return PlainTextResponse(
                 f"the message {json.dumps(message_id)} does not exist or has no buttons", HTTPStatus.BAD_REQUEST
             )
-        button = message.buttons[0]
         try:
-            await bridge.press(BOT, message_id=message_id, user=person, data=button.data, chat=message.channel)
+            await bridge.press(
+                BOT, message_id=message_id, user=person, data=button.data, chat=channel, direct_chat_id=chat_id
+            )
         except NotOfferedError:
             return PlainTextResponse("this bridge does not offer buttons", HTTPStatus.CONFLICT)
         except Exception:
-            log.exception("the press could not be reported")
+            log.error("the press could not be reported")
             return PlainTextResponse("the press could not be reported", HTTPStatus.INTERNAL_SERVER_ERROR)
-        log.info("button pressed: bot=%s message_id=%s person=%s label=%r", BOT, message_id, login, button.label)
+        if chat_id is None:
+            log.info("button pressed: bot=%s message_id=%s person=%s label=%r", BOT, message_id, login, button.label)
         return Response(status_code=HTTPStatus.NO_CONTENT)
 
     def _find(self, message_id: str) -> Message:
@@ -355,6 +386,11 @@ class MemoryChat:
             listed = {name.value for name in EVERYONE_MENTIONS}
             return f"@{mention.external_id}" if self.everyone and mention.external_id in listed else None
         return f"@{mention.external_id}" if self.native else mention.display_name
+
+
+def direct_chat(user: str) -> str:
+    """Return the id of the bot's direct chat with this person."""
+    return f"direct-{user}"
 
 
 def labels(buttons: list[Button]) -> list[str]:

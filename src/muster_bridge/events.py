@@ -44,6 +44,7 @@ POLL_BATCH = 100
 MAX_THREAD_TEXT = 4000
 
 _ACCOUNT_LINK_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
+_DIRECT_ID = re.compile(r"[^\x00\ud800-\udfff]{1,512}")
 
 
 class UnknownBotError(LookupError):
@@ -68,6 +69,11 @@ class StoredEventError(Exception):
 
 class WaitError(Exception):
     """A failure of a long poll's wait, the clock's sleep or the wait for the next event: no fault of the store."""
+
+
+def valid_direct_id(value: object) -> bool:
+    """Return whether Muster can keep a Page identifier and match it unchanged on a press or edit."""
+    return isinstance(value, str) and _DIRECT_ID.fullmatch(value) is not None
 
 
 def account_link_token(text: str) -> str | None:
@@ -215,6 +221,15 @@ class Events:
             raise InvalidEventError("message_id is empty")
         if "user" in members and not isinstance(members["user"], Person):
             raise InvalidEventError("user is not a muster_bridge.Person")
+        if "direct_chat_id" in members and not all(
+            valid_direct_id(value)
+            for value in (
+                members["direct_chat_id"],
+                members["message_id"],
+                getattr(members["user"], "external_id", None),
+            )
+        ):
+            raise InvalidEventError("a direct press needs valid direct_chat_id, message_id and user.external_id values")
         if at is not None and at.utcoffset() is None:
             raise InvalidEventError("at has no time zone")
         now = self._clock.now()
@@ -301,6 +316,7 @@ class Events:
             id=event.id,
             type=event.type,
             message_id=event.message_id if isinstance(event, PressEvent | ThreadMessageEvent) else None,
+            direct_chat_id=event.direct_chat_id if isinstance(event, PressEvent) else None,
             thread_ref=event.thread_ref if isinstance(event, ThreadMessageEvent) else None,
             user=event.user,
             chat=stored.chat,

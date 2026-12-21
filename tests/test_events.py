@@ -5,9 +5,11 @@ import asyncio
 import base64
 import gc
 import json
+import runpy
 import weakref
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import httpx
@@ -37,6 +39,9 @@ from conftest import (
     raising,
     two_bots,
 )
+from starlette.requests import Request
+from starlette.types import Message
+from test_app import DIRECT, PAGE, PAGE_EDIT, PageMessenger, http_scope, page_capabilities
 
 from muster_bridge import (
     AcknowledgedNotification,
@@ -72,6 +77,69 @@ async def test_press_queues_an_event(bridge: Harness) -> None:
     assert "chat-1" not in polled.text
 
 
+async def test_direct_press_in_poll_and_push(make_bridge: MakeBridge, callbacks: Callbacks) -> None:
+    callback = callbacks.add()
+    bridge = await make_bridge(
+        bots=two_bots(main=callback.target()), messenger=PageMessenger(), capabilities=page_capabilities()
+    )
+    boundary = "界" * 512
+    user = Person(external_id=boundary, display_name="Alice")
+    await bridge.app.press(
+        "main", direct_chat_id=boundary, message_id="m" * 512, user=user, data="ack.1.signed", chat="local-only"
+    )
+    [event] = (await bridge.poll("?wait=0")).events
+    assert json.loads((await callback.next()).body) == event
+    assert event["type"] == "press"
+    assert event["message_id"] == "m" * 512
+    assert event["direct_chat_id"] == event["user"]["external_id"] == boundary
+    assert event["data"] == "ack.1.signed"
+    assert "chat" not in event
+    assert not (await bridge.poll("?wait=0", token=TOKEN_OTHER)).events
+
+
+async def test_direct_press_requires_pages(bridge: Harness) -> None:
+    with pytest.raises(NotOfferedError, match=r"direct_messages\.pages"):
+        await bridge.app.press("main", direct_chat_id="chat-alice", message_id="d1", user=ALICE, data="action")
+    assert not (await bridge.poll("?wait=0")).events
+
+
+@pytest.mark.parametrize("invalid", ["", "界" * 513, "a\x00b", "a\ud800b"], ids=["empty", "long", "nul", "surrogate"])
+async def test_direct_press_rejects_invalid_ids_before_queueing(make_bridge: MakeBridge, invalid: str) -> None:
+    bridge = await make_bridge(messenger=PageMessenger(), capabilities=page_capabilities())
+    for chat_id, message_id, user in (
+        (invalid, "d1", ALICE),
+        ("chat-alice", invalid, ALICE),
+        ("chat-alice", "d1", ALICE.model_copy(update={"external_id": invalid})),
+    ):
+        with pytest.raises(InvalidEventError):
+            await bridge.app.press("main", direct_chat_id=chat_id, message_id=message_id, user=user, data="action")
+    assert not (await bridge.poll("?wait=0")).events
+
+
+@pytest.mark.parametrize("shown", list(AnswerShownShownAs))
+async def test_direct_press_answers_are_private(make_bridge: MakeBridge, shown: AnswerShownShownAs) -> None:
+    bridge = await make_bridge(messenger=PageMessenger(), capabilities=page_capabilities())
+    await bridge.app.press(
+        "main", direct_chat_id="chat-alice", message_id="d1", user=ALICE, data="action", chat="callback-id"
+    )
+    [press] = (await bridge.poll("?wait=0")).events
+    bridge.messenger.answer = answering(shown)
+    response = await bridge.call("POST", "/v1/answers", key="answer", body=answer_body(press["id"]))
+    [call] = bridge.messenger.calls
+    assert call.event is not None
+    assert call.event.direct_chat_id == "chat-alice"
+    assert call.event.chat == "callback-id"
+    assert call.event.user == ALICE
+    assert call.text == "Done"
+    if shown in ("direct", "ephemeral", "popup"):
+        assert response.json() == {"shown_as": shown, "replayed": False}
+    else:
+        problem_of(response, 500, "transient")
+        bridge.messenger.answer = answering(AnswerShownShownAs.direct)
+        retry = await bridge.call("POST", "/v1/answers", key="answer", body=answer_body(press["id"]))
+        assert retry.json() == {"shown_as": "direct", "replayed": False}
+
+
 async def test_occurred_at_defaults_to_the_clock(bridge: Harness) -> None:
     bridge.clock.advance(90)
     await bridge.app.message_deleted("main", message_id="m1", update_id="u1")
@@ -79,6 +147,63 @@ async def test_occurred_at_defaults_to_the_clock(bridge: Harness) -> None:
     await bridge.app.message_deleted("main", message_id="m2", update_id="u2")
     events = (await bridge.poll("?wait=0")).events
     assert [event["occurred_at"] for event in events] == ["2026-10-18T10:01:30Z", "2026-10-18T10:01:30.5Z"]
+
+
+@pytest.mark.parametrize("private", [True, False])
+async def test_memory_example_keeps_pages_and_answers_private(
+    clock: FakeClock, caplog: pytest.LogCaptureFixture, private: bool
+) -> None:
+    demo = runpy.run_path(str(Path(__file__).parents[1] / "examples" / "memory_bridge.py"))
+    people = demo["parse_users"]("alice:Alice,bob:Bob")
+    chat = demo["MemoryChat"](channels={"alerts"}, people=people, private=private, native=False)
+    features = {"direct_messages", "buttons"}
+    if private:
+        features.add("private_answers")
+    app = BridgeApp(make_config(capabilities=demo["capabilities"](features)), chat, _clock=clock)
+    headers = {"Authorization": f"Bearer {TOKEN_MAIN}", "Idempotency-Key": "page"}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge", headers=headers
+    ) as client:
+        sent = await client.post(DIRECT, json={**PAGE, "user_external_id": "alice"})
+        message_id, chat_id = sent.json()["message_id"], sent.json()["chat_id"]
+
+        async def press(login: str) -> int:
+            async def receive() -> Message:
+                return {"type": "http.request", "body": json.dumps({"message_id": message_id, "user": login}).encode()}
+
+            request = Request(http_scope("POST", "/demo/press", []), receive)
+            status: int = (await chat.demo_press(request, app)).status_code
+            return status
+
+        assert await press("bob") == 400
+        assert await press("alice") == 204
+        [event] = (await client.get("/v1/events?wait=0")).json()["events"]
+        assert event["direct_chat_id"] == chat_id
+        assert event["message_id"] == message_id
+        assert event["data"] == "ack.1.signed"
+        # A refusal must reach whoever pressed, even if that person was not the original recipient.
+        await app.press("main", message_id=message_id, direct_chat_id=chat_id, user=people["bob"], data=event["data"])
+        _, refused = (await client.get("/v1/events?wait=0")).json()["events"]
+        text = "This message was not sent to you."
+        response = await client.post(
+            "/v1/answers", headers={"Idempotency-Key": "answer"}, json={"event_id": refused["id"], "text": text}
+        )
+        assert response.json()["shown_as"] == ("ephemeral" if private else "direct")
+        assert chat.latest_page_answer == {"bob": text}
+        path = DIRECT + "/" + message_id
+        problem_of(await client.put(path, json={**PAGE_EDIT, "chat_id": "wrong"}), 404, "gone")
+        for _ in range(2):
+            assert (await client.put(path, json={**PAGE_EDIT, "chat_id": chat_id})).status_code == 204
+        assert await press("alice") == 400
+        assert chat.pages[message_id].body == PAGE_EDIT["body"]
+        assert chat.pages[message_id].layout.status.key == "acknowledged"
+        assert not chat.messages
+    await app.aclose()
+    assert [r.message for r in caplog.records if r.name == "memory_bridge"] == [
+        "direct message sent: layout=true status=firing buttons=2",
+        "direct message edited: layout=true status=acknowledged buttons=0",
+        "direct message edited: layout=true status=acknowledged buttons=0",
+    ]
 
 
 async def test_random_id_without_update_id(make_bridge: MakeBridge) -> None:

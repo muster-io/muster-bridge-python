@@ -229,6 +229,12 @@ def prepare(config: Config, messenger: object) -> Prepared:
     else:
         info_body, info, info_problems = _build_info(config, roles)
         problems += info_problems
+        direct = info.capabilities.direct_messages if info is not None else None
+        if direct and direct.pages and not _has_coroutine(messenger, "edit_direct_message"):
+            problems.append(
+                "capabilities.direct_messages.pages needs a messenger that implements "
+                "DirectMessageEditor (edit_direct_message)"
+            )
     if problems or info is None:
         raise ConfigError(problems)
     targets: dict[str, ParsedTarget | None] = {}

@@ -18,7 +18,9 @@ from conftest import (
     REPLY_BODY,
     TOKEN_MAIN,
     TOKEN_OTHER,
+    Call,
     FailingStore,
+    FakeMessenger,
     Harness,
     MakeBridge,
     all_capabilities,
@@ -40,8 +42,13 @@ from muster_bridge import (
     AnswerShownShownAs,
     Button,
     ButtonStyle,
+    Capabilities,
     CapabilitiesButtons,
+    CapabilitiesDirectMessages,
+    DirectMessageInput,
     DirectMessageSent,
+    EditDirectMessageInput,
+    Gone,
     KeyClaim,
     KeyState,
     LayoutBlock,
@@ -64,6 +71,199 @@ STILL_RUNNING = "A request with this Idempotency-Key is still running."
 NO_KEY = "Send an Idempotency-Key header of 1 to 255 visible ASCII characters (no spaces)."
 ANSWER_BODY = answer_body(event_id_of("main", "press", "u1"))
 """The body of an answer to the press that report_press("u1") reports."""
+
+DIRECT = "/v1/direct-messages"
+PAGE_LAYOUT = {
+    **LAYOUT,
+    "fields": [],
+    "summary": "",
+    "labels": [],
+    "alerts": None,
+    "owner": None,
+    "notices": ["Page · critical", "Step 1 of the chain API", "Route API · Team SRE"],
+    "links": [{"label": "#42", "url": LAYOUT["links"][0]["url"]}],
+}
+PAGE = {
+    "user_external_id": "u-alice",
+    "body": "Page · critical\nStep 1 of the chain API\nHighErrorRate\n[#42]("
+    + LAYOUT["links"][0]["url"]
+    + ")\nRoute API · Team SRE",
+    "layout": PAGE_LAYOUT,
+    "buttons": [
+        {"label": "Acknowledge", "style": "primary", "data": "ack.1.signed"},
+        {"label": "Snooze 1h", "style": "neutral", "data": "snooze.1.signed"},
+    ],
+}
+PAGE_BODY = json.dumps(PAGE)
+PAGE_EDIT = {
+    "chat_id": "chat-alice",
+    "body": PAGE["body"].replace("\n", "\nAcknowledged by Alice at 10:05\n", 1),
+    "layout": {
+        **PAGE_LAYOUT,
+        "status": {"key": "acknowledged", "word": "Acknowledged"},
+        "notices": [
+            "Page · critical",
+            "Acknowledged by Alice at 10:05",
+            "Step 1 of the chain API",
+            "Route API · Team SRE",
+        ],
+    },
+}
+PAGE_EDIT_BODY = json.dumps(PAGE_EDIT)
+
+
+def page_capabilities() -> Capabilities:
+    capabilities = all_capabilities()
+    capabilities.direct_messages = CapabilitiesDirectMessages(bot_can_start=False, pages=True)
+    return capabilities
+
+
+class PageMessenger(FakeMessenger):
+    """A messenger that also sends and edits Pages. FakeMessenger alone still only sends Account link codes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.edit_error: BaseException | None = None
+        self.dm = self._send
+
+    async def _send(self, bot: str, message: DirectMessageInput) -> DirectMessageSent:
+        return DirectMessageSent(message_id="d1", chat_id="chat-alice" if message.layout is not None else None)
+
+    async def edit_direct_message(self, bot: str, message_id: str, message: EditDirectMessageInput) -> None:
+        await self._record(Call("edit_direct_message", bot, message_id, message))
+        if self.edit_error is not None:
+            raise self.edit_error
+
+
+async def test_page_send_replay_and_edit(make_bridge: MakeBridge) -> None:
+    messenger = PageMessenger()
+    bridge = await make_bridge(capabilities=page_capabilities(), messenger=messenger)
+    for body, replayed in ((PAGE_BODY, False), (DM_BODY, True)):
+        response = await bridge.call("POST", DIRECT, token=TOKEN_OTHER, key="page", body=body)
+        assert response.status_code == 201
+        assert response.json() == {"chat_id": "chat-alice", "message_id": "d1", "replayed": replayed}
+    for message_id in ("d1", "d1", "d%2F2"):
+        response = await bridge.call("PUT", DIRECT + "/" + message_id, token=TOKEN_OTHER, body=PAGE_EDIT_BODY)
+        assert response.status_code == 204
+        assert not response.content
+    send, *edits = messenger.calls
+    assert send.bot == "other"
+    assert send.key == "page"
+    assert isinstance(send.payload, DirectMessageInput)
+    assert send.payload.model_dump(mode="json") == PAGE
+    assert [call.message_id for call in edits] == ["d1", "d1", "d/2"]
+    for call in edits:
+        assert call.bot == "other"
+        assert call.key is None
+        assert call.method == "edit_direct_message"
+        assert isinstance(call.payload, EditDirectMessageInput)
+        assert call.payload.model_dump(mode="json") == PAGE_EDIT
+    messenger.edit_error = Gone("Deleted.")
+    problem_of(await bridge.call("PUT", DIRECT + "/d1", token=TOKEN_OTHER, body=PAGE_EDIT_BODY), 404, "gone")
+    assert not (await bridge.poll("?wait=0", token=TOKEN_OTHER)).events
+
+
+@pytest.mark.parametrize("extensions_first", [False, True])
+async def test_only_exact_fields_identify_a_page_its_actions_and_its_answer(
+    make_bridge: MakeBridge, extensions_first: bool
+) -> None:
+    def extended(original: dict[str, Any], **extra: object) -> dict[str, Any]:
+        return {**extra, **original} if extensions_first else {**original, **extra}
+
+    messenger = PageMessenger()
+    bridge = await make_bridge(capabilities=page_capabilities(), messenger=messenger)
+    page = extended(PAGE, USER_EXTERNAL_ID="other", BUTTONS=[])
+    page["buttons"] = [extended(button, DATA="other") for button in PAGE["buttons"]]
+    edit = extended(PAGE_EDIT, CHAT_ID="other")
+    assert (await bridge.call("POST", DIRECT, key="k", body=json.dumps(page))).status_code == 201
+    assert (await bridge.call("PUT", DIRECT + "/d1", body=json.dumps(edit))).status_code == 204
+    channel = await bridge.report_press("channel")
+    await bridge.app.press(
+        "main", direct_chat_id="chat-alice", message_id="d1", user=ALICE, data="ack.1.signed", update_id="direct"
+    )
+    target = event_id_of("main", "press", "direct")
+    answer = extended(json.loads(answer_body(target)), EVENT_ID=channel, TEXT="other")
+    messenger.answer = answering(AnswerShownShownAs.direct)
+    assert (await bridge.call("POST", "/v1/answers", key="answer", body=json.dumps(answer))).status_code == 200
+    sent, edited, shown = messenger.calls
+    assert sent.payload == DirectMessageInput.model_validate(PAGE)
+    assert edited.payload == EditDirectMessageInput.model_validate(PAGE_EDIT)
+    assert shown.event is not None
+    assert shown.event.id == target
+    assert shown.text == "Done"
+
+
+async def test_a_code_only_messenger_needs_no_editor_or_chat_id(bridge: Harness) -> None:
+    problem_of(await bridge.call("POST", DIRECT, key="k", body=PAGE_BODY), 400, "invalid")
+    problem_of(await bridge.call("PUT", DIRECT + "/d1", body=PAGE_EDIT_BODY), 404, "invalid")
+    assert not bridge.messenger.calls
+    for replayed in (False, True):
+        response = await bridge.call("POST", DIRECT, key="k", body=DM_BODY)
+        assert response.json() == {"message_id": "d1", "replayed": replayed}
+    assert bridge.messenger.count("send_direct_message") == 1
+
+
+@pytest.mark.parametrize("field", ["message_id", "chat_id"])
+@pytest.mark.parametrize(
+    "invalid", [None, "", "界" * 513, "a\x00b", "a\ud800b"], ids=["missing", "empty", "long", "nul", "surrogate"]
+)
+async def test_page_ids_checked_before_caching(make_bridge: MakeBridge, field: str, invalid: str | None) -> None:
+    messenger = PageMessenger()
+    bridge = await make_bridge(capabilities=page_capabilities(), messenger=messenger)
+    boundary = "界" * 512
+    valid = DirectMessageSent(chat_id=boundary, message_id=boundary)
+    messenger.dm = answering(valid.model_copy(update={field: invalid}))
+    problem_of(await bridge.call("POST", DIRECT, key="k", body=PAGE_BODY), 500, "transient")
+    messenger.dm = answering(valid)
+    for replayed in (False, True):
+        response = await bridge.call("POST", DIRECT, key="k", body=PAGE_BODY)
+        assert response.json() == {"message_id": boundary, "chat_id": boundary, "replayed": replayed}
+    assert messenger.count("send_direct_message") == 2
+
+
+async def test_invalid_pages_never_reach_the_messenger(make_bridge: MakeBridge) -> None:
+    bridge = await make_bridge(capabilities=page_capabilities(), messenger=PageMessenger())
+    changes: dict[str, Any]
+    for changes in (
+        {"user_external_id": "a\x00b"},
+        {"body": "界" * 501},
+        {"layout": None},
+        {"layout": {}},
+        {"layout": {**PAGE_LAYOUT, "order": ["fields"] * 4}},
+        {"buttons": None},
+        {"buttons": PAGE["buttons"] * 2},
+        {"buttons": [{"label": "Ack", "style": "primary", "data": "bad data"}]},
+    ):
+        body = json.dumps({**PAGE, **changes})
+        problem_of(await bridge.call("POST", DIRECT, key="k", body=body), 400, "invalid")
+    for changes in (
+        {"chat_id": ""},
+        {"chat_id": "a\x00b"},
+        {"body": "界" * 501},
+        {"layout": {**PAGE_LAYOUT, "order": None}},
+    ):
+        body = json.dumps({**PAGE_EDIT, **changes})
+        problem_of(await bridge.call("PUT", DIRECT + "/d1", body=body), 400, "invalid")
+    for message_id in ("a%00b", "a" * 513):
+        problem_of(await bridge.call("PUT", DIRECT + "/" + message_id, body=PAGE_EDIT_BODY), 400, "invalid")
+    assert bridge.messenger.calls == []
+
+
+async def test_buttons_need_a_page_and_button_support(make_bridge: MakeBridge) -> None:
+    capabilities = page_capabilities()
+    capabilities.buttons = None
+    bridge = await make_bridge(capabilities=capabilities, messenger=PageMessenger())
+    code_with_buttons = json.dumps({**json.loads(DM_BODY), "buttons": []})
+    for body in (code_with_buttons, PAGE_BODY):
+        problem_of(await bridge.call("POST", DIRECT, key="k", body=body), 400, "invalid")
+    plain = {k: v for k, v in PAGE.items() if k != "buttons"}
+    body = json.dumps({**plain, "Layout": None, "USER_EXTERNAL_ID": "other"})
+    response = await bridge.call("POST", DIRECT, key="k", body=body)
+    assert response.status_code == 201
+    assert response.json()["chat_id"] == "chat-alice"
+    [send] = bridge.messenger.calls
+    assert isinstance(send.payload, DirectMessageInput)
+    assert send.payload.model_dump(mode="json", exclude_unset=True) == plain
 
 
 async def prepare(bridge: Harness, path: str) -> None:

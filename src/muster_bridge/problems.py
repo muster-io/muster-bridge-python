@@ -15,6 +15,8 @@ from urllib.parse import quote, quote_plus
 from pydantic import ValidationError
 from starlette.responses import Response
 
+from muster_bridge.models import DirectMessageProblem
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -74,7 +76,7 @@ class Gone(BridgeError):  # noqa: N818  (named after the protocol's class, as th
     """The message or its Thread no longer exists.
 
     With edit_window_closed the message still exists, but is past the messenger's edit window; Muster then posts a
-    new Root message.
+    new Root message. Muster never republishes a Page.
     """
 
     error_class = "gone"
@@ -87,10 +89,15 @@ class Gone(BridgeError):  # noqa: N818  (named after the protocol's class, as th
 class Forbidden(BridgeError):  # noqa: N818  (named after the protocol's class, as the story names it)
     """The channel does not exist, the bot lacks the rights there, or the person blocked the bot.
 
-    A channel that does not exist is forbidden, never gone.
+    A channel that does not exist is forbidden, never gone. For a Page, give the reason "bot_blocked" or
+    "account_unavailable" when known. Other reasons and reasons outside Pages are omitted.
     """
 
     error_class = "forbidden"
+
+    def __init__(self, detail: str = "", *, reason: str | None = None) -> None:
+        super().__init__(detail)
+        self.reason = reason
 
 
 class Invalid(BridgeError):  # noqa: N818  (named after the protocol's class, as the story names it)
@@ -129,6 +136,7 @@ DECLARED: dict[str, frozenset[str]] = {
     "checkChannel": frozenset({"forbidden", "rate_limited", "transient"}),
     "findUsers": frozenset({"invalid", "rate_limited", "transient"}),
     "sendDirectMessage": frozenset({"invalid", "forbidden", "rate_limited", "transient"}),
+    "editDirectMessage": frozenset({"invalid", "forbidden", "gone", "rate_limited", "transient"}),
     "answerEvent": frozenset({"invalid", "gone", "rate_limited", "transient"}),
     "sendNotification": frozenset({"invalid", "forbidden", "rate_limited", "transient"}),
     "pollEvents": frozenset({"invalid", "rate_limited", "transient"}),
@@ -247,11 +255,13 @@ def problem_response(
     retry_after: float = 0.0,
     scope: str = "channel",
     edit_window_closed: bool = False,
+    direct_forbidden: bool = False,
+    page_reason: str | None = None,
 ) -> Response:
     """Answer a problem of the class, with its status unless another is given.
 
-    rate_limited adds Retry-After and its scope; gone adds the one reason the protocol defines. The caller redacts and
-    cuts the detail.
+    rate_limited adds Retry-After and its scope. A gone problem may explain that the edit window closed.
+    Only the 403 of a direct message uses DirectMessageProblem. The caller redacts and cuts the detail.
     """
     status = status or CLASS_STATUS[error_class]
     body: dict[str, Any] = {"title": CLASS_TITLE[error_class], "status": status}
@@ -264,6 +274,10 @@ def problem_response(
         headers["Retry-After"] = str(retry_after_seconds(retry_after))
     if error_class == "gone" and edit_window_closed:
         body["reason"] = "edit_window_closed"
+    if status == HTTPStatus.FORBIDDEN and error_class == "forbidden" and direct_forbidden:
+        if page_reason in ("bot_blocked", "account_unavailable"):
+            body["reason"] = page_reason
+        body = DirectMessageProblem.model_validate(body).model_dump(mode="json", by_alias=True, exclude_unset=True)
     return Response(encode_json(body), status, headers, media_type="application/problem+json")
 
 

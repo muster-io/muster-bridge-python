@@ -25,10 +25,8 @@ from conftest import (
     Callbacks,
     FailingStore,
     FakeGateway,
-    FakeMessenger,
     Harness,
     MakeBridge,
-    all_capabilities,
     answer_body,
     event_id_of,
     problem_of,
@@ -42,6 +40,7 @@ from openapi_core.datatypes import RequestParameters
 from openapi_core.testing import MockRequest, MockResponse
 from openapi_core.validation.request.exceptions import InvalidRequestBody, MissingRequiredParameter
 from openapi_core.validation.response.exceptions import InvalidData
+from test_app import PAGE_BODY, PAGE_EDIT_BODY, PageMessenger, page_capabilities
 from test_layout import LAYOUT, with_layout
 
 from muster_bridge import (
@@ -82,6 +81,7 @@ REPLY = "/v1/messages/m1/thread-replies"
 CHECK = "/v1/channels/alerts/check"
 USERS = "/v1/users"
 DM = "/v1/direct-messages"
+EDIT_PAGE = DM + "/d1"
 NOTIFY = "/v1/notifications"
 ANSWERS = "/v1/answers"
 EVENTS = "/v1/events"
@@ -104,6 +104,10 @@ def spec_operations() -> dict[str, tuple[str, str, dict[str, Any]]]:
 
 def forbidden() -> BaseException:
     return Forbidden("The bot has not joined this channel.")
+
+
+def blocked() -> BaseException:
+    return Forbidden("Blocked.", reason="bot_blocked")
 
 
 def limited() -> BaseException:
@@ -261,11 +265,22 @@ EXCHANGES = [
     Exchange("findUsers", "429", "GET", USERS + "?handle=alice", 429, error=limited),
     Exchange("findUsers", "500", "GET", USERS + "?handle=alice", 500, error=broken),
     Exchange("sendDirectMessage", "201", "POST", DM, 201, DM_BODY),
+    Exchange("sendDirectMessage", "201 code replayed", "POST", DM, 201, DM_BODY, setup=replay(DM, DM_BODY)),
+    Exchange("sendDirectMessage", "201 Page", "POST", DM, 201, PAGE_BODY),
+    Exchange("sendDirectMessage", "201 Page replayed", "POST", DM, 201, PAGE_BODY, setup=replay(DM, PAGE_BODY)),
     Exchange("sendDirectMessage", "400", "POST", DM, 400, '{"body":""}', invalid=True),
     Exchange("sendDirectMessage", "401", "POST", DM, 401, DM_BODY, token="wrong"),
     Exchange("sendDirectMessage", "403", "POST", DM, 403, DM_BODY, error=forbidden),
+    Exchange("sendDirectMessage", "403 Page", "POST", DM, 403, PAGE_BODY, error=blocked),
     Exchange("sendDirectMessage", "429", "POST", DM, 429, DM_BODY, error=limited),
     Exchange("sendDirectMessage", "500", "POST", DM, 500, DM_BODY, error=broken),
+    Exchange("editDirectMessage", "204", "PUT", EDIT_PAGE, 204, PAGE_EDIT_BODY),
+    Exchange("editDirectMessage", "400", "PUT", EDIT_PAGE, 400, "{}", invalid=True),
+    Exchange("editDirectMessage", "401", "PUT", EDIT_PAGE, 401, PAGE_EDIT_BODY, token="wrong"),
+    Exchange("editDirectMessage", "403", "PUT", EDIT_PAGE, 403, PAGE_EDIT_BODY, error=blocked),
+    Exchange("editDirectMessage", "404", "PUT", EDIT_PAGE, 404, PAGE_EDIT_BODY, error=gone),
+    Exchange("editDirectMessage", "429", "PUT", EDIT_PAGE, 429, PAGE_EDIT_BODY, error=limited),
+    Exchange("editDirectMessage", "500", "PUT", EDIT_PAGE, 500, PAGE_EDIT_BODY, error=broken),
     Exchange("answerEvent", "200", "POST", ANSWERS, 200, ANSWER),
     Exchange("answerEvent", "400", "POST", ANSWERS, 400, '{"text":""}', invalid=True),
     Exchange("answerEvent", "401", "POST", ANSWERS, 401, ANSWER, token="wrong"),
@@ -367,15 +382,18 @@ def test_every_operation_has_an_exchange() -> None:
 @pytest.mark.parametrize("exchange", EXCHANGES, ids=[f"{e.op} {e.name}" for e in EXCHANGES])
 async def test_requests_and_answers_match_the_specification(make_bridge: MakeBridge, exchange: Exchange) -> None:
     store = FailingStore()
-    messenger = FakeMessenger()
+    messenger = PageMessenger()
     gateway = FakeGateway()
-    bridge = await make_bridge(messenger=messenger, store=store, roles=BOTH_ROLES, gateway=gateway)
+    bridge = await make_bridge(
+        messenger=messenger, capabilities=page_capabilities(), store=store, roles=BOTH_ROLES, gateway=gateway
+    )
     if exchange.op == "answerEvent" and exchange.setup is None:
         await bridge.report_press("u1")
     if exchange.setup is not None:
         await exchange.setup(bridge, store)
     if exchange.error is not None:
-        failure = raising(exchange.error())
+        messenger.edit_error = exchange.error()
+        failure = raising(messenger.edit_error)
         for name in ("post", "edit", "reply", "check", "answer", "find", "dm", "delete"):
             setattr(messenger, name, failure)
         gateway.send = failure
@@ -456,12 +474,13 @@ async def test_info_of_a_gateway_matches_the_specification(make_bridge: MakeBrid
 
 
 async def test_info_with_every_member_matches_the_specification(make_bridge: MakeBridge) -> None:
-    capabilities = all_capabilities()
+    capabilities = page_capabilities()
     assert capabilities.buttons is not None
     capabilities.buttons.styles = list(ButtonStyle)
     capabilities.private_answers = [CapabilitiesPrivateAnswer.ephemeral, CapabilitiesPrivateAnswer.popup]
     capabilities.delete = CapabilitiesDelete(max_age_seconds=86400)
     bridge = await make_bridge(
+        messenger=PageMessenger(),
         capabilities=capabilities,
         link_url_template="https://chat.example.org/bots/muster?start={token}",
         roles=BOTH_ROLES,
@@ -519,12 +538,20 @@ class Push:
 
 async def test_pushes_match_the_webhook(make_bridge: MakeBridge, callbacks: Callbacks) -> None:
     callback = callbacks.add()
-    bridge = await make_bridge(bots=two_bots(main=callback.target()), roles=BOTH_ROLES)
+    bridge = await make_bridge(
+        bots=two_bots(main=callback.target()),
+        roles=BOTH_ROLES,
+        capabilities=page_capabilities(),
+        messenger=PageMessenger(),
+    )
     await every_event(bridge, FailingStore())
+    await bridge.app.press("main", message_id="d1", direct_chat_id="chat-alice", user=ALICE, data="ack.1.signed")
+    poll = await bridge.call("GET", EVENTS + "?wait=0")
+    check_exchange("pollEvents", poll, valid_request=True)
     types = set()
     await bridge.call("POST", NOTIFY, key="k0", body=ACTION_BODY)
     await bridge.app.acknowledge("main", "n1")
-    for _ in range(6):
+    for _ in range(7):
         pushed = await callback.next()
         headers = Headers(list(pushed.headers.items()))
         SPEC.validate_webhook_request(Push(pushed.body, RequestParameters(header=headers)))

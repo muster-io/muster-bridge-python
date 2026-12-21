@@ -24,9 +24,10 @@ version 1; a breaking protocol change would be a new protocol version, not a new
 
 ## Quick start
 
-[`examples/memory_bridge.py`](https://github.com/muster-io/muster-bridge-python/blob/master/examples/memory_bridge.py) is a whole bridge in one file: its messenger lives in memory
-and writes every message the bot posts to the log. Run it with a token, the one a Bridge Connection in Muster would
-hold. In a clone, with [uv](https://docs.astral.sh/uv/):
+[`examples/memory_bridge.py`](https://github.com/muster-io/muster-bridge-python/blob/master/examples/memory_bridge.py)
+keeps messages in memory. It displays channel messages and Account link codes in the log. For a Page it logs
+only the presence of a layout, the status and the button count. A real bridge must keep codes out of logs.
+Run the example from a clone with [uv](https://docs.astral.sh/uv/) and a token for a Bridge Connection in Muster.
 
 ```sh
 printf example-token > /tmp/bt
@@ -38,7 +39,7 @@ or with the package installed beside uvicorn (`pip install muster-bridge uvicorn
 
 It listens on `127.0.0.1:18095` (`--listen`), knows the channels `alerts` and `ops` (`--channels`) and the people
 `alice` and `bob` (`--users`), and offers every feature of the protocol, or only those that `BRIDGE_FEATURES` lists:
-`buttons`, `thread_messages`, `direct_messages` (which also turns on `user_lookup` `login`), `private_answers`,
+`buttons`, `thread_messages`, `direct_messages` (including Pages and `user_lookup` by login), `private_answers`,
 `native_mentions`, `group_mentions`, `everyone_mentions`, `quiet_messages`, `status_color`, `deletion_events` and
 `delete`. With `--push-url` and `--push-secret-file` it pushes its events as well. In another terminal:
 
@@ -52,7 +53,7 @@ Then let Muster's conformance check run every step of the protocol against it, f
 check reaches the example on the host's loopback, which `--network host` gives only on Linux:
 
 ```sh
-docker run --rm --network host -v /tmp/bt:/token:ro ghcr.io/muster-io/muster:latest bridge check \
+docker run --rm --network host -v /tmp/bt:/token:ro ghcr.io/muster-io/muster:edge bridge check \
   http://127.0.0.1:18095 --token-file /token --channel alerts --forbidden-channel nobot --handle alice \
   --no-interactive
 ```
@@ -69,11 +70,14 @@ PASS thread_ref
 PASS forbidden_channel
 PASS user_lookup
 PASS direct_message
+PASS direct_message_page
 PASS delete
 PASS poll
 SKIP press: --no-interactive
 SKIP push: --no-interactive
 PASS answer
+SKIP notification: the bridge is not in the role gateway
+SKIP notification_acknowledged: the bridge is not in the role gateway
 ```
 
 The heart of the example is a `Config`, a messenger and the application, mounted in a Starlette application beside a
@@ -94,12 +98,12 @@ config = Config(
             styles=[ButtonStyle.primary, ButtonStyle.success, ButtonStyle.neutral, ButtonStyle.danger],
         ),
         thread_messages=CapabilitiesThreadMessages.all,
-        direct_messages=CapabilitiesDirectMessages(bot_can_start=True),
+        direct_messages=CapabilitiesDirectMessages(bot_can_start=True, pages=True),
         delete=CapabilitiesDelete(max_age_seconds=None),
     ),
     user_lookup="login",
 )
-bridge = BridgeApp(config, chat)  # chat implements Messenger, UserFinder, DirectMessenger and Deleter
+bridge = BridgeApp(config, chat)  # chat also implements UserFinder, DirectMessenger, DirectMessageEditor and Deleter
 
 app = Starlette(
     routes=[
@@ -154,10 +158,12 @@ reach Muster late.
    Muster sent. Define them with `async def`; a method wrapped by a decorator that returns a coroutine is taken once the
    wrapper is marked with `inspect.markcoroutinefunction` (Python 3.12 or newer). For the features you declare, also
    `UserFinder` (`find_user`, for a `user_lookup` other than `none`), `DirectMessenger` (`send_direct_message`, for
-   `capabilities.direct_messages`) and `Deleter` (`delete_message`, for `capabilities.delete`). `BridgeApp` raises
+   `capabilities.direct_messages`), `DirectMessageEditor` (`edit_direct_message`, for `capabilities.direct_messages.pages`)
+   and `Deleter` (`delete_message`, for `capabilities.delete`). `BridgeApp` raises
    `ConfigError` for a configuration whose features lack their methods, or whose `info` would not match the protocol,
    naming every reason. The library validates every request against the models generated from the protocol before it
-   calls a method, and every answer before it sends it. A `layout` that does not match the protocol — a `status.key` Muster adds later, a missing `ref`, a `null` where the
+   calls a method, and every answer before it sends it. For a channel message a `layout` that does not match the
+   protocol — a `status.key` Muster adds later, a missing `ref`, a `null` where the
    protocol allows only an absent field, an `order` with a block Muster adds later — does not refuse the message: the library drops it, so that `message.layout` is
    `None` and the bridge renders `body`, and logs one warning with the place and the reason, never the message's text.
    An error anywhere else is still answered as `invalid`. The library reads a request of at most 4 MiB.
@@ -205,6 +211,34 @@ A few more things to know:
   token, a push secret or an Account link token, and it replaces the bots' tokens and push secrets in the text of
   every exception it logs; keep anything else secret, such as an event's Account link token, out of the exceptions of
   your messenger and your store.
+
+## Pages by direct message
+
+Set `CapabilitiesDirectMessages(bot_can_start=True, pages=True)` to offer Pages. Use `bot_can_start=False` if the
+person must write to the bot first. Offering Pages promises to send and edit them and, with `buttons`, to report
+presses. For Account link codes alone, leave out `pages`. A bridge that only implements `DirectMessenger` for
+codes can still return `DirectMessageSent(message_id=...)` without a chat id.
+
+1. In `send_direct_message(bot, message)`, a `message.layout` identifies a Page. Render the CommonMark
+   `message.body` or escape and display the layout's plain text. For the layout, show the first two notices
+   on send or three on edit, then the title, the link and the remaining notices, each on its own line.
+   Show the supplied `message.buttons` in order. Keep each button's signed `data` unchanged. Return
+   `DirectMessageSent(chat_id=chat_id, message_id=message_id)`. A repeated key returns both ids again.
+   The chat, message and person ids each need 1 to 512 Unicode characters, excluding NUL.
+2. Confirm a press to your messenger within its deadline, then report it with
+   `await bridge.press(bot, direct_chat_id=chat_id, message_id=message_id, user=person, data=button.data)`.
+   Poll and push carry both ids. The separate `chat` parameter stays local. When `event.direct_chat_id` is set
+   in `answer_event`, show the text privately to `event.user`, the person who pressed. If an ephemeral answer
+   or pop-up is unavailable, send the text in that person's direct chat and return `AnswerShownShownAs.direct`.
+   Only channel presses fall back to a Thread.
+3. Implement `DirectMessageEditor.edit_direct_message(bot, message_id, message)`. Replace the Page in
+   `message.chat_id` using the new `body` and `layout`, remove its buttons and avoid notifying the person where
+   the messenger allows it. Repeating the same edit succeeds. Raise `Gone` for a deleted Page. Reserve
+   `message_deleted` events for channel messages.
+
+If the bot is blocked, raise `Forbidden("The bot is blocked.", reason="bot_blocked")`. Use
+`reason="account_unavailable"` for an unavailable account and omit the reason for other refusals.
+The library sends these reasons only for Pages. It rejects a malformed Page layout as `invalid`.
 
 ## The role gateway
 
@@ -382,7 +416,9 @@ the Alert Group has, so "and K more" counts the ones the message does not list. 
 ## Checking a bridge
 
 `muster bridge check <url> --token-file <file> --channel <id>` runs every step of the protocol against a bridge and
-prints `PASS`, `FAIL` or `SKIP` for each; `--forbidden-channel` and `--handle` enable the steps that need them. Without
+prints `PASS`, `FAIL` or `SKIP` for each. `--forbidden-channel` and `--handle` enable the steps that need them.
+With `--handle alice`, the full memory example passes `direct_message_page` both unattended and interactively.
+The gateway example and the memory example with only `thread_messages` skip it. Without
 `--no-interactive` it also waits for a person to press a button (`press`) and, for a bridge that pushes, receives the
 push (`push`): it prints `PUSH <url>` once its listener (`--push-listen`) is up — point the bridge's push target there,
 with the secret of `--push-secret-file` — and `WAIT press: …, message_id <id>` before it waits. `make conformance`

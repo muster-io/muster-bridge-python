@@ -36,6 +36,7 @@ from muster_bridge.events import (
     WaitError,
     account_link_token,
     stop,
+    valid_direct_id,
 )
 from muster_bridge.gateway import AcknowledgedNotification
 from muster_bridge.messenger import bind_idempotency_key, unbind_idempotency_key
@@ -48,6 +49,8 @@ from muster_bridge.models import (
     DeleteMessageParameters,
     DirectMessageInput,
     DirectMessageSent,
+    EditDirectMessageInput,
+    EditDirectMessageParameters,
     EditMessageParameters,
     EventBatch,
     FindUsersParameters,
@@ -73,6 +76,7 @@ from muster_bridge.problems import (
     NO_STORE,
     BridgeError,
     ErrorClassName,
+    Forbidden,
     Gone,
     RateLimited,
     Redactor,
@@ -98,7 +102,7 @@ if TYPE_CHECKING:
 
     from muster_bridge.config import Clock, Config, PushTarget
     from muster_bridge.gateway import Gateway
-    from muster_bridge.messenger import Deleter, DirectMessenger, EventType, Messenger, UserFinder
+    from muster_bridge.messenger import Deleter, DirectMessageEditor, DirectMessenger, EventType, Messenger, UserFinder
     from muster_bridge.models import Button, CapabilitiesButtons
     from muster_bridge.store import NotificationStore
 
@@ -165,6 +169,7 @@ OPERATIONS = (
     Operation(
         "sendDirectMessage", "POST", "/v1/direct-messages", HTTPStatus.CREATED, DirectMessageSent, idempotent=True
     ),
+    Operation("editDirectMessage", "PUT", "/v1/direct-messages/{message_id}", HTTPStatus.NO_CONTENT, None),
     Operation("answerEvent", "POST", "/v1/answers", HTTPStatus.OK, AnswerShown, idempotent=True),
     Operation("sendNotification", "POST", "/v1/notifications", HTTPStatus.CREATED, NotificationSent, idempotent=True),
     Operation("pollEvents", "GET", "/v1/events", HTTPStatus.OK, EventBatch),
@@ -211,6 +216,7 @@ class _Call:
     claim_id: str = ""
     claimed: bool = False
     saved: bool = False
+    page: bool = False
 
     def params(self, model: type[_M]) -> _M:
         """Return the parameters of the request, validated with the model, or refuse them."""
@@ -284,7 +290,7 @@ class _Call:
             )
 
 
-def layout_mismatch(message: MessageContent) -> str | None:
+def layout_mismatch(message: MessageContent | DirectMessageInput | EditDirectMessageInput) -> str | None:
     """Return where and why the layout of a message breaks a rule of the specification that the models do not check.
 
     The models give an absent field and a null one the same value, which the fields set tell apart, and take the
@@ -360,6 +366,8 @@ class BridgeApp:
         self._roles = prepared.roles
         self._notifications: NotificationStore = cast("NotificationStore", prepared.store)
         self._info = prepared.info
+        direct = self._info.capabilities.direct_messages
+        self._pages = direct is not None and direct.pages is True
         self._info_body = prepared.info_body
         self._store = prepared.store
         self._log = prepared.logger
@@ -382,6 +390,7 @@ class BridgeApp:
             "checkChannel": self._check_channel,
             "findUsers": self._find_users,
             "sendDirectMessage": self._send_direct_message,
+            "editDirectMessage": self._edit_direct_message,
             "answerEvent": self._answer_event,
             "sendNotification": self._send_notification,
         }
@@ -418,6 +427,7 @@ class BridgeApp:
         message_id: str,
         user: Person,
         data: str,
+        direct_chat_id: str | None = None,
         update_id: str | None = None,
         at: datetime | None = None,
         chat: str | None = None,
@@ -426,17 +436,23 @@ class BridgeApp:
 
         It returns once the event is queued; pushes happen in the background, so the bridge confirms the press to its
         messenger independently of Muster. message_id is the message the button belongs to and data the button's data,
-        unchanged. update_id is the messenger's own id of the update: an update reported twice with it is queued once.
+        unchanged. For a Page give the chat_id of the sent message as direct_chat_id. The chat, message and person
+        ids each need 1 to 512 Unicode characters, excluding NUL.
+        update_id is the messenger's own id of the update: an update reported twice with it is queued once.
         at is when it happened, aware; None is now. chat is anything the bridge needs to answer the person, such as a
         chat or callback id: it comes back in ReportedEvent.chat and is never sent to Muster.
 
-        Raises UnknownBotError, NotOfferedError without capabilities.buttons, InvalidEventError for an event that would
-        not match api/bridge.yaml, and what the store raises.
+        Raises UnknownBotError, NotOfferedError without buttons or, for a direct press, Pages, InvalidEventError for
+        an event that would not match api/bridge.yaml, and what the store raises.
         """
         self._check_bot(bot)
         if self._info.capabilities.buttons is None:
             raise NotOfferedError("press needs capabilities.buttons")
         members = {"message_id": message_id, "user": user, "data": data}
+        if direct_chat_id is not None:
+            if not self._pages:
+                raise NotOfferedError("a direct press needs capabilities.direct_messages.pages")
+            members["direct_chat_id"] = direct_chat_id
         await self._report(bot, "press", members, update_id, at, chat)
 
     async def thread_message(
@@ -472,7 +488,7 @@ class BridgeApp:
     async def message_deleted(
         self, bot: str, *, message_id: str, update_id: str | None = None, at: datetime | None = None
     ) -> None:
-        """Report the deletion of a message of the bot in the messenger.
+        """Report the deletion of a channel message. For a deleted Page raise Gone on edit instead.
 
         The rest is as for press; the bridge must offer capabilities.deletion_events.
         """
@@ -606,6 +622,8 @@ class BridgeApp:
             return self._info.user_lookup != "none"
         if op.op_id == "sendDirectMessage":
             return capabilities.direct_messages is not None
+        if op.op_id == "editDirectMessage":
+            return self._pages
         if op.op_id == "pollEvents":
             return self._poll_offered
         return True
@@ -786,6 +804,12 @@ class BridgeApp:
             return self._answer_fault(call, "it cannot be encoded")
         if problem := check_json(model, body):
             return self._answer_fault(call, problem)
+        if (
+            call.page
+            and model is DirectMessageSent
+            and not all(valid_direct_id(answer.get(name)) for name in ("chat_id", "message_id"))
+        ):
+            return self._answer_fault(call, "a Page needs valid chat_id and message_id values")
         if call.claimed:
             until = self._clock.now() + KEY_RETENTION
             try:
@@ -810,6 +834,7 @@ class BridgeApp:
         retry_after: float = 0.0,
         scope: str = "channel",
         edit_window_closed: bool = False,
+        page_reason: str | None = None,
     ) -> Response:
         """Answer a problem with the detail redacted and cut."""
         return problem_response(
@@ -818,6 +843,8 @@ class BridgeApp:
             retry_after=retry_after,
             scope=scope,
             edit_window_closed=edit_window_closed,
+            direct_forbidden=call.op.op_id in ("sendDirectMessage", "editDirectMessage"),
+            page_reason=page_reason,
         )
 
     def _bridge_error(self, call: _Call, error: BridgeError) -> Response:
@@ -848,10 +875,17 @@ class BridgeApp:
             retry_after=error.retry_after if isinstance(error, RateLimited) else 0.0,
             scope=error.scope if isinstance(error, RateLimited) else "channel",
             edit_window_closed=edit_window_closed and mapped == "gone",
+            page_reason=error.reason if call.page and isinstance(error, Forbidden) else None,
         )
 
     def _failure(self, call: _Call, error: Exception) -> Response:
         """Answer any other exception as transient with a generic detail, and log it redacted."""
+        if call.page:
+            # The exception and its traceback may include private content or signed button data.
+            self._log.error(
+                "messenger call failed: operation=%s bot=%s error=%s", call.op.op_id, call.bot, type(error).__name__
+            )
+            return self._problem(call, "transient", DETAIL_MESSENGER)
         self._log.error(
             "messenger call failed: operation=%s bot=%s error=%s\n%s",
             call.op.op_id,
@@ -933,7 +967,31 @@ class BridgeApp:
 
     async def _send_direct_message(self, call: _Call) -> object:
         message = await call.body(DirectMessageInput)
+        if mismatch := layout_mismatch(message):
+            raise _Refusal("invalid", _MISMATCH + mismatch)
+        if "buttons" in message.model_fields_set and message.buttons is None:
+            raise _Refusal("invalid", f"{_MISMATCH}/buttons: must be absent, not null")
+        if message.layout is not None:
+            if not self._pages:
+                raise _Refusal("invalid", "This bridge does not offer Pages (capabilities.direct_messages.pages).")
+            if not valid_direct_id(message.user_external_id):
+                raise _Refusal("invalid", "A Page needs a valid user_external_id.")
+            self._check_content(message.body, message.buttons or [])
+            call.page = True
+        elif message.buttons is not None:
+            raise _Refusal("invalid", "Buttons on a direct message require a Page with a layout.")
         return await cast("DirectMessenger", self._messenger).send_direct_message(call.bot, message)
+
+    async def _edit_direct_message(self, call: _Call) -> None:
+        message_id = call.params(EditDirectMessageParameters).message_id
+        message = await call.body(EditDirectMessageInput)
+        if mismatch := layout_mismatch(message):
+            raise _Refusal("invalid", _MISMATCH + mismatch)
+        if not valid_direct_id(message.chat_id) or not valid_direct_id(message_id):
+            raise _Refusal("invalid", "Editing a Page requires valid chat_id and message_id values.")
+        self._check_content(message.body, [])
+        call.page = True
+        await cast("DirectMessageEditor", self._messenger).edit_direct_message(call.bot, message_id, message)
 
     async def _send_notification(self, call: _Call) -> object:
         notification = await call.body(NotificationInput)
@@ -985,7 +1043,10 @@ class BridgeApp:
             return AnswerShown(shown_as=AnswerShownShownAs.notification, replayed=False)
         if not self._has_messenger:
             raise _Refusal("gone", "The bridge does not know this event, or no longer keeps it.")
+        call.page = event.direct_chat_id is not None
         shown: object = await self._messenger.answer_event(call.bot, event, answer.text)
+        if call.page and shown not in ("ephemeral", "popup", "direct"):
+            raise _AnswerFault("the answer to a press on a direct message must be private")
         try:
             return AnswerShown.model_validate({"shown_as": shown, "replayed": False})
         except ValidationError as error:

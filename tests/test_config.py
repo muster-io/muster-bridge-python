@@ -11,6 +11,7 @@ from typing import Any, cast
 import httpx
 import pytest
 from conftest import TEST_SECRET, TOKEN_MAIN, FakeGateway, FakeMessenger, MinimalMessenger, make_config
+from test_app import PageMessenger
 
 import muster_bridge
 from muster_bridge import (
@@ -20,10 +21,14 @@ from muster_bridge import (
     Capabilities,
     CapabilitiesButtons,
     CapabilitiesDelete,
+    CapabilitiesDirectMessages,
     CapabilitiesEveryoneMention,
     CapabilitiesPrivateAnswer,
     Config,
     ConfigError,
+    DirectMessageEditor,
+    DirectMessenger,
+    EditDirectMessageInput,
     InfoRole,
     Limits,
     MemoryStore,
@@ -167,6 +172,40 @@ def test_refuses_features_without_their_protocols() -> None:
     assert "capabilities.delete needs a messenger that implements Deleter (delete_message)" in error
     capabilities = make_config().capabilities.model_copy(update={"direct_messages": None, "delete": None})
     BridgeApp(make_config(user_lookup="none", capabilities=capabilities), MinimalMessenger())
+
+
+class EditorOnly(MinimalMessenger):
+    async def edit_direct_message(self, bot: str, message_id: str, message: EditDirectMessageInput) -> None:
+        pass
+
+
+def test_pages_need_both_protocols() -> None:
+    config = minimal_config(
+        capabilities=Capabilities(direct_messages=CapabilitiesDirectMessages(bot_can_start=False, pages=True))
+    )
+    legacy: DirectMessenger = FakeMessenger()
+    assert isinstance(legacy, DirectMessenger)
+    assert not isinstance(legacy, DirectMessageEditor)
+    assert refusal(config, legacy) == (
+        "capabilities.direct_messages.pages needs a messenger that implements DirectMessageEditor (edit_direct_message)"
+    )
+    editor: DirectMessageEditor = EditorOnly()
+    assert isinstance(editor, DirectMessageEditor)
+    assert "DirectMessenger (send_direct_message)" in refusal(config, editor)
+    error = refusal(config, MinimalMessenger())
+    assert "DirectMessenger (send_direct_message)" in error
+    assert "DirectMessageEditor (edit_direct_message)" in error
+
+
+@pytest.mark.parametrize("pages", [None, False, True])
+async def test_pages_are_advertised_only_when_set(pages: bool | None) -> None:
+    direct = CapabilitiesDirectMessages(bot_can_start=False, pages=pages)
+    config = minimal_config(capabilities=Capabilities(direct_messages=direct))
+    messenger = PageMessenger() if pages else FakeMessenger()
+    app = BridgeApp(config, messenger)
+    direct.pages = not pages
+    offered = (await get_info(app, "t")).json()["capabilities"]["direct_messages"]
+    assert offered == ({"bot_can_start": False} if pages is None else {"bot_can_start": False, "pages": pages})
 
 
 class NotAsync:
