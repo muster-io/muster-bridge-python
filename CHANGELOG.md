@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3](https://github.com/muster-io/muster-bridge-python/compare/v0.1.2...v0.1.3) (2026-12-22)
+
+
+### Features
+
+* add the order of the message blocks to the layout models ([#39](https://github.com/muster-io/muster-bridge-python/issues/39)) ([42a051e](https://github.com/muster-io/muster-bridge-python/commit/42a051ee7e0b6e3e94f2e4791b7b9a852afefcf6))
+* **bridge:** support Pages by direct message ([#45](https://github.com/muster-io/muster-bridge-python/issues/45)) ([ac2cfa6](https://github.com/muster-io/muster-bridge-python/commit/ac2cfa636dea2a21d2ac0d630ba5647325bb0a32))
+
 ## [0.1.2](https://github.com/muster-io/muster-bridge-python/compare/v0.1.1...v0.1.2) (2026-11-20)
 
 
