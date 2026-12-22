@@ -20,8 +20,10 @@ from conftest import (
     problem_of,
     raising,
 )
+from test_app import DIRECT, PAGE_BODY, PAGE_EDIT_BODY, PageMessenger, page_capabilities
 
 from muster_bridge import Bot, BridgeError, Forbidden, Gone, Invalid, MessagePosted, RateLimited, Transient
+from muster_bridge.models import DirectMessageProblem
 from muster_bridge.problems import DECLARED, DETAIL_MESSENGER, Redactor, cut, map_class, retry_after_seconds
 
 pytestmark = pytest.mark.anyio
@@ -123,6 +125,46 @@ def test_map_class_keeps_declared_classes() -> None:
     for op_id, classes in DECLARED.items():
         for error_class in classes:
             assert map_class(op_id, error_class) == (error_class, False)
+
+
+@pytest.mark.parametrize("reason", ["bot_blocked", "account_unavailable", "edit_window_closed", "other", None])
+async def test_only_pages_return_known_forbidden_reasons(make_bridge: MakeBridge, reason: str | None) -> None:
+    messenger = PageMessenger()
+    bridge = await make_bridge(messenger=messenger, capabilities=page_capabilities())
+    error = Forbidden("Refused.", reason=reason)
+    messenger.dm = messenger.post = raising(error)
+    messenger.edit_error = error
+    for response in (
+        await bridge.call("POST", DIRECT, key="page", body=PAGE_BODY),
+        await bridge.call("PUT", DIRECT + "/d1", body=PAGE_EDIT_BODY),
+        await bridge.call("POST", DIRECT, key="code", body=DM_BODY),
+    ):
+        assert response.status_code == 403
+        assert response.headers["content-type"] == "application/problem+json"
+        DirectMessageProblem.model_validate_json(response.content, strict=True)
+        problem = response.json()
+        assert problem["class"] == "forbidden"
+        assert problem["detail"] == "Refused."
+        if response.request.content != DM_BODY.encode() and reason in ("bot_blocked", "account_unavailable"):
+            assert problem["reason"] == reason
+        else:
+            assert "reason" not in problem
+    channel = await bridge.call("POST", "/v1/messages", key="post", body=POST_BODY)
+    assert "reason" not in problem_of(channel, 403, "forbidden")
+
+
+async def test_page_failures_do_not_log_private_content(
+    make_bridge: MakeBridge, caplog: pytest.LogCaptureFixture
+) -> None:
+    messenger = PageMessenger()
+    bridge = await make_bridge(messenger=messenger, capabilities=page_capabilities())
+    messenger.dm = raising(RuntimeError(PAGE_BODY))
+    messenger.edit_error = RuntimeError(PAGE_EDIT_BODY)
+    problem_of(await bridge.call("POST", DIRECT, key="page", body=PAGE_BODY), 500, "transient")
+    problem_of(await bridge.call("PUT", DIRECT + "/d1", body=PAGE_EDIT_BODY), 500, "transient")
+    assert "HighErrorRate" not in logged(caplog)
+    assert "ack.1.signed" not in logged(caplog)
+    assert "chat-alice" not in logged(caplog)
 
 
 @pytest.mark.parametrize("chained", [False, True])

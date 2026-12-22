@@ -16,6 +16,7 @@ if TYPE_CHECKING:
         AnswerShownShownAs,
         DirectMessageInput,
         DirectMessageSent,
+        EditDirectMessageInput,
         MessageContent,
         MessageEdited,
         MessageInput,
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Deleter",
+    "DirectMessageEditor",
     "DirectMessenger",
     "EventType",
     "Messenger",
@@ -54,6 +56,8 @@ class ReportedEvent:
     """What the bridge passed with the report; it is never sent to Muster."""
     occurred_at: datetime
     """When it happened, in UTC."""
+    direct_chat_id: str | None = None
+    """The chat of a press on a Page. Answer the person who pressed privately."""
 
 
 @runtime_checkable
@@ -89,7 +93,11 @@ class Messenger(Protocol):
         ...
 
     async def answer_event(self, bot: str, event: ReportedEvent, text: str) -> AnswerShownShownAs:
-        """Show text to whoever caused the event, which the bridge reported, and return where it was shown."""
+        """Show text to whoever caused the event and return where it was shown.
+
+        For a press with direct_chat_id, show an ephemeral answer or pop-up if possible. Otherwise use the
+        direct chat with event.user and return AnswerShownShownAs.direct. Only channel presses fall back to a Thread.
+        """
         ...
 
 
@@ -107,7 +115,19 @@ class DirectMessenger(Protocol):
     """The messenger's direct messages, which capabilities.direct_messages needs."""
 
     async def send_direct_message(self, bot: str, message: DirectMessageInput) -> DirectMessageSent:
-        """Send a direct message from the bot, opening the direct chat if needed."""
+        """Send an Account link code or, with a layout, a Page. Return both chat_id and message_id for a Page."""
+        ...
+
+
+@runtime_checkable
+class DirectMessageEditor(Protocol):
+    """Edits of Pages, required alongside DirectMessenger for capabilities.direct_messages.pages."""
+
+    async def edit_direct_message(self, bot: str, message_id: str, message: EditDirectMessageInput) -> None:
+        """Replace the Page in message.chat_id and remove its buttons, without notifying where possible.
+
+        Repeating an edit succeeds. Raise Gone if the Page no longer exists.
+        """
         ...
 
 

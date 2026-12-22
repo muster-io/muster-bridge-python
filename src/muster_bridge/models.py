@@ -52,6 +52,9 @@ class CapabilitiesThreadMessages(StrEnum):
 
 class CapabilitiesDirectMessages(BaseModel):
     bot_can_start: bool = Field(..., description="Whether the bot can write to a person who never wrote to it.")
+    pages: bool | None = Field(
+        default=None, description="Accept Pages with layout, buttons if offered, presses and edits. Absent means false."
+    )
 
 
 class CapabilitiesPrivateAnswer(StrEnum):
@@ -160,7 +163,10 @@ class LayoutStatusKey(StrEnum):
 
 class LayoutStatus(BaseModel):
     key: LayoutStatusKey
-    word: str = Field(..., description='The status as a word in the Route\'s language, "Firing".')
+    word: str = Field(
+        ...,
+        description="The status as a word, such as \"Firing\", in the recipient's language for a Page and the Route's language for other messages.",
+    )
 
 
 class LayoutBlock(StrEnum):
@@ -279,12 +285,13 @@ class PersonList(BaseModel):
     items: list[Person] = Field(..., max_length=1)
 
 
-class DirectMessageInput(BaseModel):
-    user_external_id: str = Field(..., max_length=512, min_length=1)
-    body: str = Field(..., description="CommonMark.", max_length=2000, min_length=1)
-
-
 class DirectMessageSent(BaseModel):
+    chat_id: str | None = Field(
+        default=None,
+        description="The direct chat. Required for a Page, also on replay. Optional for an Account link code.",
+        max_length=512,
+        min_length=1,
+    )
     message_id: str
     replayed: bool = False
 
@@ -353,7 +360,13 @@ class EventBase(BaseModel):
 
 class PressEvent(EventBase):
     type: Literal["press"]
-    message_id: str = Field(..., description="The message the button belongs to, a Root message or a Thread reply.")
+    message_id: str = Field(..., description="The Root message, Thread reply or direct message the button belongs to.")
+    direct_chat_id: str | None = Field(
+        default=None,
+        description="The chat_id returned by sendDirectMessage, present exactly for a press on a direct message.",
+        max_length=512,
+        min_length=1,
+    )
     user: Person
     data: str = Field(..., description="The button's `data`, unchanged.")
 
@@ -409,6 +422,17 @@ class ProblemReason(StrEnum):
     edit_window_closed = "edit_window_closed"
 
 
+class DirectMessageProblemScope(StrEnum):
+    DirectChannel = "channel"
+    DirectBot = "bot"
+
+
+class DirectMessageProblemReason(StrEnum):
+    DirectEditWindowClosed = "edit_window_closed"
+    BotBlocked = "bot_blocked"
+    AccountUnavailable = "account_unavailable"
+
+
 class ErrorClass(StrEnum):
     transient = "transient"
     rate_limited = "rate_limited"
@@ -435,6 +459,10 @@ class CheckChannelParameters(BaseModel):
 
 class FindUsersParameters(BaseModel):
     handle: str = Field(..., max_length=320, min_length=1)
+
+
+class EditDirectMessageParameters(BaseModel):
+    message_id: str = Field(..., max_length=512, min_length=1)
 
 
 class PollEventsParameters(BaseModel):
@@ -493,7 +521,7 @@ class Capabilities(BaseModel):
     )
     deletion_events: bool | None = Field(
         default=None,
-        description="The bridge reports `message_deleted` when a message of the bot is deleted in the messenger.",
+        description="The bridge reports `message_deleted` only for a message of the bot deleted in a channel. Direct messages never produce this event.",
     )
 
 
@@ -547,6 +575,27 @@ class Problem(BaseModel):
     reason: ProblemReason | None = Field(
         default=None,
         description="For `gone`, `edit_window_closed` when the messenger refuses the edit only because of the message's age.",
+    )
+
+
+class DirectMessageProblem(BaseModel):
+    type: str | None = None
+    title: str | None = None
+    status: int | None = None
+    detail: str | None = Field(
+        default=None,
+        description="Shown to the Admin as the reason, as untrusted text; never put a secret in it.",
+        max_length=1000,
+    )
+    instance: str | None = None
+    class_: ErrorClass | None = Field(default=None, alias="class")
+    scope: DirectMessageProblemScope = Field(
+        default=DirectMessageProblemScope.DirectChannel,
+        description="For `rate_limited`, whether the wait holds one channel or every channel of the bot.",
+    )
+    reason: DirectMessageProblemReason | None = Field(
+        default=None,
+        description="For `gone`, `edit_window_closed` when the messenger refuses the edit only because of the message's age. For `forbidden` on a Page, `bot_blocked` or `account_unavailable` when known.",
     )
 
 
@@ -612,16 +661,38 @@ class Layout(BaseModel):
     )
     notices: list[str] = Field(
         ...,
-        description='The notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.',
+        description='For a Page, the lines around the title and link in the order described in `Layout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.',
     )
     assignees: list[LayoutPerson] = Field(
         ...,
-        description="The Assignees, the people the Escalation chains Paged last and reached, each with the owning Team of their chain in `team` where it has one, before an acknowledgement; empty until Muster Pages people through Escalation chains.",
+        description="Empty for a Page. For other messages, the Assignees, the people the Escalation chains Paged last and reached, each with the owning Team of their chain in `team` where it has one, before an acknowledgement; empty until Muster Pages people through Escalation chains.",
     )
     owner: LayoutPerson | None = Field(
-        ..., description="Who acknowledged the Alert Group, without a Team, while it is acknowledged; null otherwise."
+        ...,
+        description="Null for a Page, where the acknowledgement is in `notices`. For other messages, who acknowledged the Alert Group, without a Team, while it is acknowledged, or null otherwise.",
     )
-    links: list[LayoutLink] = Field(..., description='The links, "Open in Muster" to the Alert Group page first.')
+    links: list[LayoutLink] = Field(
+        ...,
+        description='A Page has one link to the Alert Group labelled `#N`. Other messages list "Open in Muster" first.',
+    )
+
+
+class DirectMessageInput(BaseModel):
+    user_external_id: str = Field(..., max_length=512, min_length=1)
+    body: str = Field(..., description="CommonMark.", max_length=2000, min_length=1)
+    layout: Layout | None = Field(
+        default=None,
+        description="Present only for Pages. The title, number, status, notices and link carry the short Page.",
+    )
+    buttons: list[Button] | None = Field(
+        default=None, description="Only with layout and when the bridge offers buttons."
+    )
+
+
+class EditDirectMessageInput(BaseModel):
+    chat_id: str = Field(..., max_length=512, min_length=1)
+    body: str = Field(..., description="CommonMark.", max_length=2000, min_length=1)
+    layout: Layout
 
 
 class MessageContent(BaseModel):

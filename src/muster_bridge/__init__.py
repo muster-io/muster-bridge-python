@@ -15,6 +15,7 @@ from muster_bridge.gateway import AcknowledgedNotification, Gateway
 from muster_bridge.mentions import replace_mentions
 from muster_bridge.messenger import (
     Deleter,
+    DirectMessageEditor,
     DirectMessenger,
     EventType,
     Messenger,
@@ -35,6 +36,7 @@ from muster_bridge.models import (
     CapabilitiesThreadMessages,
     DirectMessageInput,
     DirectMessageSent,
+    EditDirectMessageInput,
     InfoEventDelivery,
     InfoRole,
     InfoUserLookup,
@@ -100,9 +102,11 @@ __all__ = [
     "Config",
     "ConfigError",
     "Deleter",
+    "DirectMessageEditor",
     "DirectMessageInput",
     "DirectMessageSent",
     "DirectMessenger",
+    "EditDirectMessageInput",
     "EventType",
     "Forbidden",
     "Gateway",

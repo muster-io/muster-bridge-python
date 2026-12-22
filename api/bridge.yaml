@@ -83,6 +83,10 @@ info:
     | `forbidden` | the channel is missing, the bot was removed from it or lacks a right, the bot was blocked | marks the Destination Broken until a check succeeds |
     | `invalid` | the request cannot succeed as sent: too long, malformed, an unknown id | ends that delivery as Not delivered, without retrying |
 
+    A Page by direct message has no Destination. Sending or editing it never makes a Destination Broken.
+    A `rate_limited` answer with a valid `Retry-After` holds the whole Connection whatever the `scope`.
+    A `gone` answer ends the send as `direct_refused` or fails the edit. Muster never publishes the Page again.
+
     A missing channel is `forbidden`, never `gone`. A problem without a `class`, or an answer that is not a problem, is
     classified by its status: `401` and `403` as `forbidden`; `408` as `transient`; `429`, and `503` with `Retry-After`,
     as `rate_limited`; other `5xx` as `transient`; `404`, `410`, a redirect and everything else as `invalid`. Timeouts
@@ -350,9 +354,11 @@ paths:
       tags:
       - People
       summary: Send a direct message from the bot (optional)
-      description: Offered when `capabilities.direct_messages` is declared with `bot_can_start`. Muster uses it to send the
-        code of an Account link to the account a person named in their Muster profile. The bridge opens the direct chat
-        if needed. An account that cannot receive a message from the bot is `forbidden`.
+      description: |-
+        With `direct_messages.bot_can_start`, send an Account link code, opening the chat if needed. With
+        `direct_messages.pages`, send a Page to a linked person. If the bot cannot start a chat, Muster requires
+        a link made by a token the person sent to this bot. A Page always includes a layout and requires a
+        `chat_id` in the answer. A person who cannot receive messages from this bot is `forbidden`.
       parameters:
       - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -373,7 +379,40 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          $ref: '#/components/responses/DirectForbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Transient'
+  /v1/direct-messages/{message_id}:
+    parameters:
+    - $ref: '#/components/parameters/MessageId'
+    put:
+      operationId: editDirectMessage
+      tags:
+      - People
+      summary: Edit a Page in its direct chat (optional)
+      description: |-
+        With `direct_messages.pages`, replace the text and layout of the message in the given chat, removing
+        its buttons. Edit without notifying where possible. Repeating the same edit succeeds. Answer `gone`
+        for a missing Page, including one deleted by the person. Never send `message_deleted` for a direct message.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EditDirectMessageInput'
+      responses:
+        '204':
+          description: Edited.
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/DirectForbidden'
+        '404':
+          $ref: '#/components/responses/Gone'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -387,8 +426,10 @@ paths:
       description: 'Muster''s answer to a press, a Text command, an Account link request or an acknowledged
         notification: a refusal, "Done: Acknowledged #42", "Linked to Muster user …", "Already taken by Alice". The
         bridge shows `text` to the person who caused the event `event_id` and says where: an answer to a press privately
-        when its messenger allows that (`private_answers`) and the press is recent enough, otherwise in the Thread of
-        the message; an answer to a `thread_message` in that Thread, never as a pop-up; an answer to an `account_link`
+        when its messenger allows that (`private_answers`) and the press is recent enough. For a press with
+        `direct_chat_id` the fallback must stay private: use the direct chat with the person who pressed and report
+        `shown_as: direct`. Other presses fall back to the Thread of the message. An answer to a `thread_message`
+        goes in that Thread, never as a pop-up; an answer to an `account_link`
         in the direct chat it came from; an answer to a `notification_acknowledged` in the call, read out while the
         person is on the line, or in the reply to the message. Muster calls it within a few seconds of receiving the
         event and before acknowledging it, or not at all; an event the bridge no longer knows, or can no longer answer
@@ -636,6 +677,12 @@ components:
             status: 403
             detail: The bot is not a member of this channel.
             class: forbidden
+    DirectForbidden:
+      description: '`forbidden`: the bot cannot reach this person.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/DirectMessageProblem'
     Gone:
       description: '`gone`: the message, its Thread or the event no longer exists.'
       content:
@@ -817,6 +864,9 @@ components:
             bot_can_start:
               type: boolean
               description: Whether the bot can write to a person who never wrote to it.
+            pages:
+              type: boolean
+              description: Accept Pages with layout, buttons if offered, presses and edits. Absent means false.
         private_answers:
           type: array
           description: 'How the bridge can show an answer to one person only: an ephemeral message, a pop-up (short plain
@@ -873,7 +923,8 @@ components:
               minimum: 1
         deletion_events:
           type: boolean
-          description: The bridge reports `message_deleted` when a message of the bot is deleted in the messenger.
+          description: The bridge reports `message_deleted` only for a message of the bot deleted in a channel.
+            Direct messages never produce this event.
     Limits:
       type: object
       required:
@@ -1044,16 +1095,30 @@ components:
     Layout:
       type: object
       description: |-
-        The content of a Root message or a test message as structured data, for a bridge that renders it natively
+        The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
         instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
         buttons, which stay in `buttons`.
         Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
         or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
         A test message has the mark of a test as its first notice, as `body` has it first.
         Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
-        cannot mention anyone. When Muster shortens `body` to `limits.max_body_length`, `layout` loses the same parts:
-        the description first, then the Alerts, the summary and the labels, while the title, the status, the fields,
+        cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
+        `layout` loses the same parts as `body`. It drops the description first, then the Alerts, the summary and the
+        labels, while the title, the status, the fields,
         the people and the links always stay; a bridge that has to cut more cuts in the same order.
+
+        **Pages by direct message** use a fixed line order. Render the first two `notices` on a send or the first
+        three on an edit, then `title` on its own line, then the sole link in `links`, then the remaining `notices`.
+        Each notice is one line. The link label is `#N` for the Alert Group's `number` and its URL opens the group in Muster.
+
+        The first notice is the Page heading with Severity. An edit inserts the change of status immediately after
+        the heading. For an acknowledgement this line says who acknowledged the Alert Group and when. Next comes the
+        Escalation chain step with any on-call details and the importance of the Page. The notices after the link
+        give the Route and any Teams on one line, then a prompt to act in the web UI only on a send without buttons.
+        `status.key` is `firing` on a send and the new status on an edit. `status.word` is its translation in the
+        recipient's language. Neither adds a line. `owner` and `alerts` are null, `assignees`, `fields` and `labels`
+        are empty arrays, and `summary` and `description` are empty strings. The empty blocks keep the default `order`.
+        Muster shortens the same names and title in the layout and body, keeping the whole link.
       required:
       - number
       - title
@@ -1122,7 +1187,8 @@ components:
           - type: 'null'
         notices:
           type: array
-          description: The notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the
+          description: For a Page, the lines around the title and link in the order described in `Layout`.
+            For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the
             Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and
             "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are
             `assignees`, not a line.
@@ -1130,19 +1196,21 @@ components:
             type: string
         assignees:
           type: array
-          description: The Assignees, the people the Escalation chains Paged last and reached, each with the owning Team
+          description: Empty for a Page. For other messages, the Assignees, the people the Escalation chains Paged
+            last and reached, each with the owning Team
             of their chain in `team` where it has one, before an acknowledgement; empty until Muster Pages people through
             Escalation chains.
           items:
             $ref: '#/components/schemas/LayoutPerson'
         owner:
-          description: Who acknowledged the Alert Group, without a Team, while it is acknowledged; null otherwise.
+          description: Null for a Page, where the acknowledgement is in `notices`. For other messages, who
+            acknowledged the Alert Group, without a Team, while it is acknowledged, or null otherwise.
           oneOf:
           - $ref: '#/components/schemas/LayoutPerson'
           - type: 'null'
         links:
           type: array
-          description: The links, "Open in Muster" to the Alert Group page first.
+          description: A Page has one link to the Alert Group labelled `#N`. Other messages list "Open in Muster" first.
           items:
             $ref: '#/components/schemas/LayoutLink'
     LayoutStatus:
@@ -1160,7 +1228,8 @@ components:
           - resolved
         word:
           type: string
-          description: The status as a word in the Route's language, "Firing".
+          description: The status as a word, such as "Firing", in the recipient's language for a Page
+            and the Route's language for other messages.
     LayoutBlock:
       type: string
       description: A movable block of a Root message — the fields, the text (the summary and the description), the key
@@ -1506,12 +1575,43 @@ components:
           description: CommonMark.
           minLength: 1
           maxLength: 2000
+        layout:
+          $ref: '#/components/schemas/Layout'
+          description: Present only for Pages. The title, number, status, notices and link carry the short Page.
+        buttons:
+          type: array
+          description: Only with layout and when the bridge offers buttons.
+          items:
+            $ref: '#/components/schemas/Button'
+    EditDirectMessageInput:
+      type: object
+      required:
+      - chat_id
+      - body
+      - layout
+      properties:
+        chat_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+        body:
+          type: string
+          description: CommonMark.
+          minLength: 1
+          maxLength: 2000
+        layout:
+          $ref: '#/components/schemas/Layout'
     DirectMessageSent:
       type: object
       required:
       - message_id
       - replayed
       properties:
+        chat_id:
+          type: string
+          description: The direct chat. Required for a Page, also on replay. Optional for an Account link code.
+          minLength: 1
+          maxLength: 512
         message_id:
           type: string
         replayed:
@@ -1652,7 +1752,12 @@ components:
             const: press
           message_id:
             type: string
-            description: The message the button belongs to, a Root message or a Thread reply.
+            description: The Root message, Thread reply or direct message the button belongs to.
+          direct_chat_id:
+            type: string
+            description: The chat_id returned by sendDirectMessage, present exactly for a press on a direct message.
+            minLength: 1
+            maxLength: 512
           user:
             $ref: '#/components/schemas/Person'
           data:
@@ -1707,8 +1812,10 @@ components:
       allOf:
       - $ref: '#/components/schemas/EventBase'
       - type: object
-        description: A message of the bot was deleted in the messenger; sent when `capabilities.deletion_events` is
-          declared.
+        description: A message of the bot was deleted in a channel. Send this event only with
+          `capabilities.deletion_events`. The event identifies a channel message by `message_id` alone.
+          Never report a deleted direct message here, even if it has the same id. Answer `gone` on a later
+          `editDirectMessage` for the deleted Page.
         required:
         - message_id
         properties:
@@ -1787,6 +1894,47 @@ components:
             age.
           enum:
           - edit_window_closed
+    DirectMessageProblem:
+      type: object
+      description: A problem with the optional reasons for refusing a Page. Omit the reason for an Account link code.
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+          description: Shown to the Admin as the reason, as untrusted text; never put a secret in it.
+          maxLength: 1000
+        instance:
+          type: string
+        class:
+          $ref: '#/components/schemas/ErrorClass'
+        scope:
+          type: string
+          description: For `rate_limited`, whether the wait holds one channel or every channel of the bot.
+          enum:
+          - channel
+          - bot
+          x-enum-varnames:
+          - DirectChannel
+          - DirectBot
+          default: channel
+        reason:
+          type: string
+          description: For `gone`, `edit_window_closed` when the messenger refuses the edit only because of the message's
+            age. For `forbidden` on a Page, `bot_blocked` or `account_unavailable` when known.
+          enum:
+          - edit_window_closed
+          - bot_blocked
+          - account_unavailable
+          x-enum-varnames:
+          - DirectEditWindowClosed
+          - BotBlocked
+          - AccountUnavailable
     ErrorClass:
       type: string
       enum:
