@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 from pydantic import BaseModel, PrivateAttr, ValidationError, model_serializer, model_validator
 
@@ -17,6 +17,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pydantic import ModelWrapValidatorHandler, SerializationInfo, SerializerFunctionWrapHandler
+
+    # The outer filter names message fields. Indexes belong to nested collections.
+    _FieldFilter = set[str] | dict[str, Any] | None
 
 # PageLayout is exactly CompactLayout, with no channel fields. Both Page constructors
 # require this subclass. Keep the original shared Layout and its direct field access
@@ -75,6 +78,34 @@ def _split_root(raw: dict[str, Any]) -> tuple[Layout | None, models.StructuredRo
     return (Layout.model_validate_json(encode_json(compact), strict=True) if compact else None), ordered
 
 
+class _LayoutView(BaseModel):
+    # Retain the wire field so Pydantic applies the caller's complete filter, including
+    # collection indexes and __all__, to each view before they share a JSON object.
+    layout: Layout | models.StructuredRootLayout | models.ThreadLayout
+
+
+def _pack_layout(
+    result: dict[str, Any],
+    info: SerializationInfo,
+    ordered: models.StructuredRootLayout | models.ThreadLayout | None,
+    compact: Layout | None = None,
+) -> None:
+    result.pop("layout", None)
+    for part in (compact, ordered):
+        if part is None:
+            continue
+        view = _LayoutView(layout=part).model_dump(
+            mode=info.mode,
+            include=cast("_FieldFilter", info.include),
+            exclude=cast("_FieldFilter", info.exclude),
+            exclude_unset=True,
+            exclude_none=info.exclude_none,
+            exclude_defaults=info.exclude_defaults,
+        )
+        if "layout" in view:
+            result.setdefault("layout", {}).update(view["layout"])
+
+
 class MessageContent(models.MessageContent):
     """Root or test content. The optional Compact and ordered views describe the same message."""
 
@@ -102,13 +133,8 @@ class MessageContent(models.MessageContent):
     @model_serializer(mode="wrap")
     def _pack(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> dict[str, Any]:
         result: dict[str, Any] = handler(self)
-        if self._ordered is None or (info.exclude and "layout" in info.exclude):
-            return result
-        if info.include is not None and "layout" not in info.include:
-            return result
-        layout = self.layout.model_dump(mode=info.mode, exclude_unset=True) if self.layout else {}
-        layout.update(self._ordered.model_dump(mode=info.mode, exclude_unset=True))
-        result["layout"] = layout
+        if self._ordered is not None:
+            _pack_layout(result, info, self._ordered, self.layout)
         return result
 
 
@@ -123,10 +149,7 @@ class _Reply(BaseModel):
     @model_serializer(mode="wrap")
     def _pack(self, handler: SerializerFunctionWrapHandler, info: SerializationInfo) -> dict[str, Any]:
         result: dict[str, Any] = handler(self)
-        if self.layout is None:
-            result.pop("layout", None)
-        elif "layout" in result:
-            result["layout"] = self.layout.model_dump(mode=info.mode, exclude_unset=True)
+        _pack_layout(result, info, self.layout)
         return result
 
 

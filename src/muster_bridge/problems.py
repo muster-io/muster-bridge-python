@@ -75,8 +75,8 @@ class RateLimited(BridgeError):  # noqa: N818  (named after the protocol's class
 class Gone(BridgeError):  # noqa: N818  (named after the protocol's class, as the story names it)
     """The message or its Thread no longer exists.
 
-    With edit_window_closed the message still exists, but is past the messenger's edit window; Muster then posts a
-    new Root message. Muster never republishes a Page.
+    With edit_window_closed the message still exists and its edit window has expired. Muster posts a new
+    Root for a Root edit. For editThreadReply this ends the edit without a replacement. A Page is never republished.
     """
 
     error_class = "gone"

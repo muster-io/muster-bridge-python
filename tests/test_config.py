@@ -85,6 +85,29 @@ def test_advertised_reply_edits_need_an_async_editor() -> None:
         )
 
 
+def test_advertised_reply_edits_bind_three_positional_arguments() -> None:
+    class MissingBot(MinimalMessenger):
+        async def edit_thread_reply(self, reply_id: str, reply: ThreadReplyEditInput) -> MessageEdited:
+            raise AssertionError
+
+    class RequiredKeyword(MinimalMessenger):
+        async def edit_thread_reply(
+            self, bot: str, reply_id: str, reply: ThreadReplyEditInput, *, channel: str
+        ) -> MessageEdited:
+            raise AssertionError
+
+    class OptionalKeyword(MinimalMessenger):
+        async def edit_thread_reply(
+            self, bot: str, reply_id: str, reply: ThreadReplyEditInput, *, channel: str = ""
+        ) -> MessageEdited:
+            raise AssertionError
+
+    config = minimal_config(capabilities=Capabilities(edit_thread_replies=True))
+    for editor in (MissingBot(), RequiredKeyword()):
+        assert "ThreadReplyEditor (edit_thread_reply)" in refusal(config, editor)
+    BridgeApp(config, OptionalKeyword())
+
+
 def test_pyproject_declares_the_distribution() -> None:
     project = PYPROJECT["project"]
     assert project["name"] == "muster-bridge"

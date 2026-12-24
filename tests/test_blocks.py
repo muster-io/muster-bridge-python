@@ -195,6 +195,44 @@ async def test_model_roundtrip(make_bridge: MakeBridge, op: str) -> None:
 
 
 @pytest.mark.parametrize("op", OPERATIONS)
+async def test_nested_layout_filters(make_bridge: MakeBridge, op: str) -> None:
+    method, path, plain, status = OPERATIONS[op]
+    bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
+    ordered = profile_layout(op, BLOCKS)
+    layouts = [ordered, {**LAYOUT, **ordered}] if op in ROOT else [ordered]
+    for index, layout in enumerate(layouts):
+        body = with_layout(plain, layout)
+        response = await bridge.call(method, path, key=f"filter-{index}", body=body)
+        assert response.status_code == status, response.text
+        value = bridge.messenger.calls[-1].payload
+        assert isinstance(value, Content)
+
+        without_owner = json.loads(body)
+        without_owner["layout"].pop("owner", None)
+        assert value.model_dump(mode="json", exclude={"layout": {"owner"}}) == without_owner
+        assert json.loads(value.model_dump_json(exclude={"layout": {"owner"}})) == without_owner
+
+        without_fallback = json.loads(body)
+        del without_fallback["layout"]["blocks"][1]["fallback"]
+        excluded: dict[str, Any] = {"layout": {"blocks": {1: {"fallback"}}}}
+        assert value.model_dump(mode="json", exclude=excluded) == without_fallback
+        assert json.loads(value.model_dump_json(exclude=excluded)) == without_fallback
+
+        included: dict[str, Any] = {"layout": {"blocks": {"__all__": {"id"}}, "owner": {"name"}, "show_number": True}}
+        selected: dict[str, Any] = {"blocks": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}
+        if op in ROOT:
+            selected["show_number"] = False
+        if "owner" in layout:
+            selected["owner"] = {"name": "Alice Smith"}
+        assert value.model_dump(include=included) == {"layout": selected}
+        assert json.loads(value.model_dump_json(include=included)) == {"layout": selected}
+
+        single: dict[str, Any] = {"layout": {"blocks": {1: {"id"}}}}
+        assert value.model_dump(include=single) == {"layout": {"blocks": [{"id": "b"}]}}
+        assert json.loads(value.model_dump_json(include=single)) == {"layout": {"blocks": [{"id": "b"}]}}
+
+
+@pytest.mark.parametrize("op", OPERATIONS)
 async def test_isolate_layout(make_bridge: MakeBridge, op: str) -> None:
     method, path, plain, status = OPERATIONS[op]
     bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
@@ -307,22 +345,26 @@ CORPUS_SHA256 = "597e8c05b0ea9ac98d78c0d81e98bfb522d09c3eacdf19e0e96756875ef8cc1
 Content = MessageContent | ThreadReplyInput | ThreadReplyEditInput
 
 
-def sized_request(op: str, size: int) -> str:
-    """Size a real request in bytes, including JSON escapes and an unknown block extension."""
-    method, _, plain, _ = OPERATIONS[op]
-    data = json.loads(with_buttons(plain, 1, "ack.1.signed"))
-    text = '界🔔<"&>\n'
-    if method == "POST":
+def sized_request(op: str, size: int, envelope: dict[str, Any]) -> str:
+    """Fill a known plain-text field up to an exact UTF-8 size after JSON escaping."""
+    data = dict(envelope)
+    if not data["buttons"]:
+        data["buttons"] = [{"label": "Ack", "style": "primary", "data": "a1.k1.c2ln"}]
+    if "channel_id" in data:
+        data["channel_id"] = 'ch-alerts/"\\界'
+    if "thread_ref" in data:
+        data["thread_ref"] = 't-m1/"\\界'
+    if OPERATIONS[op][0] == "POST":
+        data["notify"] = True
         data["mentions"] = [{"ref": "a1", "external_id": "alice", "display_name": "Alice"}]
-        text += "[@Alice](muster-mention:a1)"
-    data["body"] = text
-    block = {"kind": "future", "format": "v2", "id": "x", "fallback": text, "extra": ""}
+        data["body"] += " [@Alice](muster-mention:a1)"
+    block = {"kind": "future", "format": "v2", "id": "x", "fallback": data["body"], "text": '界🔔"\\'}
     data["layout"] = profile_layout(op, [block])
+    block["text"] += "x" * (size - len(json.dumps(data, ensure_ascii=False).encode()))
     raw = json.dumps(data, ensure_ascii=False)
-    n, tail = divmod(size - len(raw.encode()), 6)
-    raw = raw.replace('"extra": ""', '"extra": "' + r"\u003c" * n + "x" * tail + '"')
     assert len(raw.encode()) == size
-    assert r"\u003c" in raw
+    assert not raw.endswith("\n")
+    assert r"界🔔\"\\x" in raw
     return raw
 
 
@@ -337,9 +379,32 @@ async def check_limit(bridge: Harness, op: str, raw: str, key: str, *, fits: boo
     assert response.status_code == status, response.text
     [call] = bridge.messenger.calls[before:]
     assert isinstance(call.payload, Content)
-    want = json.loads(raw)
-    want["layout"]["blocks"][0].pop("extra", None)
-    assert call.payload.model_dump(mode="json", exclude_unset=True) == want
+    ids = {"postMessage": None, "editMessage": "m1", "replyInThread": "m1", "editThreadReply": "r1"}
+    assert call.message_id == ids[op]
+    if key.startswith("wire-"):
+        check_sized_payload(call.payload)
+    assert call.payload.model_dump(mode="json", exclude_unset=True) == json.loads(raw)
+
+
+def check_sized_payload(value: Content) -> None:
+    assert value.buttons
+    if isinstance(value, MessageInput | ThreadReplyInput):
+        assert value.notify is True
+        [person] = value.mentions
+        assert person.external_id == "alice"
+        assert f"(muster-mention:{person.ref})" in value.body
+    if isinstance(value, MessageInput | ThreadReplyEditInput):
+        assert value.channel_id == 'ch-alerts/"\\界'
+    if isinstance(value, ThreadReplyInput | ThreadReplyEditInput):
+        assert value.thread_ref == 't-m1/"\\界'
+    if isinstance(value, ThreadReplyEditInput):
+        assert value.message_id == "m1"
+    layout = value.structured_layout if isinstance(value, MessageContent) else value.layout
+    assert layout is not None
+    [block] = layout.blocks.root
+    assert block.text is not None
+    assert block.text.startswith('界🔔"\\x')
+    assert block.fallback == value.body
 
 
 @pytest.mark.parametrize("op", OPERATIONS)
@@ -347,7 +412,8 @@ async def test_profile_limits(make_bridge: MakeBridge, op: str) -> None:
     _, _, plain, _ = OPERATIONS[op]
     bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
     for size in (JSON_LIMIT - 1, JSON_LIMIT, JSON_LIMIT + 1):
-        await check_limit(bridge, op, sized_request(op, size), f"wire-{size}", fits=size <= JSON_LIMIT)
+        raw = sized_request(op, size, json.loads(plain))
+        await check_limit(bridge, op, raw, f"wire-{size}", fits=size <= JSON_LIMIT)
     if op in ROOT:
         for size in (TITLE_LIMIT - 1, TITLE_LIMIT, TITLE_LIMIT + 1):
             data = json.loads(plain)
@@ -422,9 +488,17 @@ async def replay_case(bridge: Harness, corpus: dict[str, Any], op: str, row: dic
     method, path, _, status = OPERATIONS[op]
     assert corpus["success"][op] == status
     request = dict(corpus["requests"][op])
-    layout = dict(corpus["legacy"]) if row.get("legacy") else {}
+    legacy = row.get("legacy", False)
+    layout: dict[str, Any] = {}
+    if legacy:
+        request["title"] = "#1 Disk full"
+        layout.update(corpus["legacy"])
+        if row["name"] == "attached":
+            layout.update(summary="", notices=row["display"])
     if "blocks" in row:
-        layout.update(profile_layout(op, row["blocks"]))
+        layout["blocks"] = row["blocks"]
+        if op in ROOT:
+            layout.update(show_number=legacy, show_status_word=False)
     if layout:
         request["layout"] = layout
     for key in ("body", "buttons", "layout"):
@@ -445,6 +519,19 @@ async def replay_case(bridge: Harness, corpus: dict[str, Any], op: str, row: dic
     if row["expected"] == "body":
         request.pop("layout", None)
     assert call.payload.model_dump(mode="json", exclude_unset=True) == request, row["name"]
+    if legacy:
+        assert isinstance(call.payload, MessageContent)
+        assert call.payload.title == "#1 Disk full"
+        assert call.payload.layout is not None
+        if row["name"] == "attached":
+            assert call.payload.layout.summary == ""
+            assert call.payload.layout.notices == ["Attached to #7"]
+            assert call.payload.structured_layout is not None
+            assert call.payload.structured_layout.show_number is True
+            assert call.payload.structured_layout.show_status_word is False
+        else:
+            assert call.payload.layout.model_dump(mode="json", exclude_unset=True) == corpus["legacy"]
+            assert call.payload.structured_layout is None
     expected_display(call.payload, row)
 
 
@@ -463,10 +550,14 @@ async def test_profile_corpus(make_bridge: MakeBridge) -> None:
         "body_code_points": list(BODY_LIMITS),
     }
     for op in OPERATIONS:
-        bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
         for row in corpus["cases"]:
             if not row.get("root_only") or op in ROOT:
+                bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
                 await replay_case(bridge, corpus, op, row)
+        bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
+        for limit in corpus["limits"]["json_bytes"]:
+            raw_request = sized_request(op, limit["size"], corpus["requests"][op])
+            await check_limit(bridge, op, raw_request, f"wire-{limit['size']}", fits=limit["fits"])
     for row in corpus["features"]:
         await check_features(make_bridge, ReplyMessenger(), row)
     for row in corpus["refresh"]:

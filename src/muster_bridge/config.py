@@ -231,15 +231,7 @@ def prepare(config: Config, messenger: object) -> Prepared:
         info_body, info, info_problems = _build_info(config, roles)
         problems += info_problems
         direct = info.capabilities.direct_messages if info is not None else None
-        if (
-            info is not None
-            and info.capabilities.edit_thread_replies is True
-            and (
-                not isinstance(messenger, ThreadReplyEditor)
-                or not _has_coroutine(messenger, "edit_thread_reply")
-                or getattr(type(messenger), "edit_thread_reply", None) is ThreadReplyEditor.edit_thread_reply
-            )
-        ):
+        if info is not None and info.capabilities.edit_thread_replies is True and not _has_reply_editor(messenger):
             problems.append(
                 "capabilities.edit_thread_replies needs a messenger that implements "
                 "ThreadReplyEditor (edit_thread_reply)"
@@ -269,6 +261,21 @@ def prepare(config: Config, messenger: object) -> Prepared:
 
 def _has_coroutine(messenger: object, name: str) -> bool:
     return inspect.iscoroutinefunction(getattr(messenger, name, None))
+
+
+def _has_reply_editor(messenger: object) -> bool:
+    if (
+        not isinstance(messenger, ThreadReplyEditor)
+        or not _has_coroutine(messenger, "edit_thread_reply")
+        or getattr(type(messenger), "edit_thread_reply", None) is ThreadReplyEditor.edit_thread_reply
+    ):
+        return False
+    # A runtime-checkable protocol only checks membership. Bind the exact positional call without invoking it.
+    try:
+        inspect.signature(messenger.edit_thread_reply).bind("bot", "reply_id", object())
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _check_roles(config: Config, messenger: object) -> tuple[tuple[InfoRole, ...], list[str]]:
