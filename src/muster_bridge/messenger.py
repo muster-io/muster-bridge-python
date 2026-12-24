@@ -12,17 +12,15 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 if TYPE_CHECKING:
     from datetime import datetime
 
+    from muster_bridge.blocks import MessageContent, MessageInput, ThreadReplyEditInput, ThreadReplyInput
     from muster_bridge.models import (
         AnswerShownShownAs,
         DirectMessageInput,
         DirectMessageSent,
         EditDirectMessageInput,
-        MessageContent,
         MessageEdited,
-        MessageInput,
         MessagePosted,
         Person,
-        ThreadReplyInput,
         ThreadReplyPosted,
     )
 
@@ -33,6 +31,7 @@ __all__ = [
     "EventType",
     "Messenger",
     "ReportedEvent",
+    "ThreadReplyEditor",
     "UserFinder",
     "idempotency_key",
 ]
@@ -97,6 +96,19 @@ class Messenger(Protocol):
 
         For a press with direct_chat_id, show an ephemeral answer or pop-up if possible. Otherwise use the
         direct chat with event.user and return AnswerShownShownAs.direct. Only channel presses fall back to a Thread.
+        """
+        ...
+
+
+@runtime_checkable
+class ThreadReplyEditor(Protocol):
+    """Edit an existing Thread reply when capabilities.edit_thread_replies is true."""
+
+    async def edit_thread_reply(self, bot: str, reply_id: str, reply: ThreadReplyEditInput) -> MessageEdited:
+        """Replace the exact reply quietly after checking its bot, channel, parent and Thread reference.
+
+        Empty buttons remove the earlier ones. Repeated edits succeed. Raise Gone for a missing reply
+        or Thread and Gone with edit_window_closed=True for an expired window. Never create a replacement.
         """
         ...
 

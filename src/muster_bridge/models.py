@@ -6,7 +6,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import AnyUrl, AwareDatetime, BaseModel, Field, RootModel
+from pydantic import AnyUrl, AwareDatetime, BaseModel, ConfigDict, Field, RootModel
 
 
 class InfoProtocolVersion(StrEnum):
@@ -165,7 +165,7 @@ class LayoutStatus(BaseModel):
     key: LayoutStatusKey
     word: str = Field(
         ...,
-        description="The status as a word, such as \"Firing\", in the recipient's language for a Page and the Route's language for other messages.",
+        description="The nonempty status word, such as \"Firing\", in the recipient's language for a Page and the Route's language for other messages.",
     )
 
 
@@ -242,20 +242,13 @@ class MessageEdited(BaseModel):
     truncated: bool = False
 
 
-class ThreadReplyInput(BaseModel):
-    thread_ref: str | None = Field(
-        ...,
-        description="The last `thread_ref` Muster received for the message — from `postMessage` or an earlier reply — or `null` when it has none.",
-        max_length=512,
-    )
-    body: str = Field(..., description="CommonMark, at most `limits.max_body_length` code points.")
-    buttons: list[Button]
-    mentions: list[Mention]
-    notify: bool = Field(..., description="Loud (`true`) or Quiet (`false`).")
-
-
 class ThreadReplyPosted(BaseModel):
-    message_id: str = Field(..., description="The reply; presses on its buttons name it.", max_length=512, min_length=1)
+    message_id: str = Field(
+        ...,
+        description="The reply. Button presses name it and `editThreadReply` uses it as `reply_id`.",
+        max_length=512,
+        min_length=1,
+    )
     thread_ref: str = Field(..., max_length=512, min_length=1)
     truncated: bool = False
     replayed: bool = False
@@ -453,6 +446,10 @@ class ReplyInThreadParameters(BaseModel):
     message_id: str = Field(..., max_length=512, min_length=1)
 
 
+class EditThreadReplyParameters(BaseModel):
+    reply_id: str = Field(..., max_length=512, min_length=1)
+
+
 class CheckChannelParameters(BaseModel):
     channel_id: str = Field(..., max_length=512, min_length=1)
 
@@ -485,6 +482,14 @@ class CapabilitiesButtons(BaseModel):
 
 
 class Capabilities(BaseModel):
+    structured_blocks: bool | None = Field(
+        default=None,
+        description="The bridge renders ordered blocks on Root messages, tests and Thread replies. Independent of editing.",
+    )
+    edit_thread_replies: bool | None = Field(
+        default=None,
+        description="The bridge can edit a specific Thread reply. Independent of structured blocks and deletion.",
+    )
     buttons: CapabilitiesButtons | None = Field(
         default=None, description="The bridge shows buttons and reports presses on them."
     )
@@ -523,6 +528,11 @@ class Capabilities(BaseModel):
         default=None,
         description="The bridge reports `message_deleted` only for a message of the bot deleted in a channel. Direct messages never produce this event.",
     )
+
+
+class StructuredValue(BaseModel):
+    value: str = Field(..., description="A visible plain value, including an explicitly empty string.")
+    links: list[LayoutLink] | None = Field(default=None, description="Links belonging to this exact value.")
 
 
 class LayoutAlerts(BaseModel):
@@ -627,7 +637,29 @@ class Info(BaseModel):
     )
 
 
-class Layout(BaseModel):
+class StructuredItem(BaseModel):
+    name: str = Field(..., description="The displayed name or alias.")
+    count: int | None = Field(default=None, ge=0)
+    remaining: int | None = Field(
+        default=None, description="Number of additional values reported by a visible remainder.", ge=0
+    )
+    values: list[StructuredValue] | None = None
+
+
+class StructuredRow(BaseModel):
+    resolved: bool
+    resolved_emoji: str | None = Field(
+        default=None,
+        description="Required for a resolved Alert. Use this instead of the Root status emoji.",
+        min_length=1,
+    )
+    line: str | None = None
+    labels: list[StructuredItem] | None = None
+    annotations: list[StructuredItem] | None = None
+    links: list[LayoutLink] | None = Field(default=None, description="Links belonging to the whole row.")
+
+
+class CompactLayout(BaseModel):
     number: int = Field(
         ...,
         description="The Alert Group's number alone, without `#`, as a field of its own, because `#N` in text becomes a hashtag in some messengers.",
@@ -661,7 +693,7 @@ class Layout(BaseModel):
     )
     notices: list[str] = Field(
         ...,
-        description='For a Page, the lines around the title and link in the order described in `Layout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.',
+        description='For a Page, the lines around the title and link in the order described in `CompactLayout`. For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are `assignees`, not a line.',
     )
     assignees: list[LayoutPerson] = Field(
         ...,
@@ -677,10 +709,46 @@ class Layout(BaseModel):
     )
 
 
+class PageLayout(CompactLayout):
+    pass
+
+
+class StructuredBlock(BaseModel):
+    id: str = Field(..., description="Stable occurrence ID within this message.", min_length=1)
+    kind: str = Field(
+        ..., description="An open name such as labels, annotations, information, alerts, text or service.", min_length=1
+    )
+    format: str = Field(
+        ..., description="An open display hint such as plain, inline, or a selected Alert format.", min_length=1
+    )
+    fallback: str = Field(
+        ...,
+        description="CommonMark for this block only, with the same links and visible data as its typed fields.",
+        min_length=1,
+        pattern="\\S",
+    )
+    origin: str | None = Field(
+        default=None, description="The selected source of visible values, for example group, common or aggregate."
+    )
+    caption: str | None = None
+    text: str | None = Field(default=None, description="Plain visible text, preserving line breaks.")
+    bold: bool | None = None
+    bold_names: bool | None = None
+    fields: list[LayoutField] | None = None
+    items: list[StructuredItem] | None = None
+    rows: list[StructuredRow] | None = None
+    firing_count: int | None = Field(default=None, ge=0)
+    resolved_count: int | None = Field(default=None, ge=0)
+    resolved_style: str | None = Field(
+        default=None, description="How to mark resolved rows, including a strike on every visible line where selected."
+    )
+    links: list[LayoutLink] | None = None
+
+
 class DirectMessageInput(BaseModel):
     user_external_id: str = Field(..., max_length=512, min_length=1)
     body: str = Field(..., description="CommonMark.", max_length=2000, min_length=1)
-    layout: Layout | None = Field(
+    layout: PageLayout | None = Field(
         default=None,
         description="Present only for Pages. The title, number, status, notices and link carry the short Page.",
     )
@@ -692,7 +760,88 @@ class DirectMessageInput(BaseModel):
 class EditDirectMessageInput(BaseModel):
     chat_id: str = Field(..., max_length=512, min_length=1)
     body: str = Field(..., description="CommonMark.", max_length=2000, min_length=1)
-    layout: Layout
+    layout: PageLayout
+
+
+class StructuredBlocks(RootModel[list[StructuredBlock]]):
+    root: list[StructuredBlock] = Field(
+        ...,
+        description="Visible body content in display order. The Root heading and envelope buttons are separate.\nEach occurrence must have a distinct ID. The entire array must be usable before rendering any of it.",
+        min_length=1,
+    )
+
+
+class Layout(CompactLayout):
+    blocks: StructuredBlocks | None = None
+    show_number: bool | None = Field(
+        default=None, description="Whether the composed heading includes the Alert Group number."
+    )
+    show_status_word: bool | None = Field(
+        default=None,
+        description="Whether the status word is visible. A hidden word stays available as data in Compact.",
+    )
+
+
+class StructuredRootLayout(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    blocks: StructuredBlocks
+    show_number: bool
+    show_status_word: bool
+
+
+class ThreadLayout(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    blocks: StructuredBlocks
+
+
+class ThreadReplyInput(BaseModel):
+    thread_ref: str | None = Field(
+        ...,
+        description="The last `thread_ref` Muster received for the message — from `postMessage` or an earlier reply — or `null` when it has none.",
+        max_length=512,
+    )
+    body: str = Field(..., description="CommonMark, at most `limits.max_body_length` code points.")
+    buttons: list[Button]
+    mentions: list[Mention]
+    notify: bool = Field(..., description="Loud (`true`) or Quiet (`false`).")
+    layout: ThreadLayout | None = None
+
+
+class ThreadReplyEditInput(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel_id: str = Field(
+        ..., description="The original channel of the parent message.", max_length=512, min_length=1
+    )
+    message_id: str = Field(
+        ...,
+        description="The original parent message ID from the path of `replyInThread`.",
+        max_length=512,
+        min_length=1,
+    )
+    thread_ref: str = Field(
+        ...,
+        description="The opaque Thread reference returned when this reply was posted.",
+        max_length=512,
+        min_length=1,
+    )
+    body: str = Field(
+        ..., description="Complete CommonMark content within `limits.max_body_length`. No Mention markers."
+    )
+    buttons: list[Button]
+    layout: ThreadLayout | None = None
+
+
+class ChannelLayout(RootModel[Layout | StructuredRootLayout]):
+    root: Layout | StructuredRootLayout = Field(
+        ...,
+        description="Either a complete Compact projection, optionally extended with blocks, or only the new projection.",
+    )
 
 
 class MessageContent(BaseModel):
@@ -708,7 +857,7 @@ class MessageContent(BaseModel):
     )
     title: str = Field(
         ...,
-        description="`#N` and the Alert Group's title, plain text; shown as the heading and linked to `link`.",
+        description="The complete visible heading in plain text, linked to `link`. The number appears only where the heading\nincludes it. Never append it or a status word to a custom title. The status emoji is supplied separately.",
         max_length=512,
         min_length=1,
     )
@@ -720,7 +869,7 @@ class MessageContent(BaseModel):
     buttons: list[Button] = Field(
         ..., description="In order. Empty when the message has none, always empty without `capabilities.buttons`."
     )
-    layout: Layout | None = None
+    layout: ChannelLayout | None = None
 
 
 class MessageInput(MessageContent):

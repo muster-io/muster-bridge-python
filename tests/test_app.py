@@ -4,6 +4,8 @@
 import asyncio
 import json
 import socket
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, cast
 
@@ -36,6 +38,7 @@ from conftest import (
 )
 from starlette.applications import Starlette
 from starlette.routing import Mount
+from starlette.types import ASGIApp
 from test_layout import EARLIER_LAYOUT, LAYOUT, with_layout
 
 from muster_bridge import (
@@ -398,31 +401,36 @@ class ReadyServer(uvicorn.Server):
         self.ready.set()
 
 
-async def test_uvicorn_serves_the_app(bridge: Harness) -> None:
+@asynccontextmanager
+async def live_client(app: ASGIApp) -> AsyncIterator[httpx.AsyncClient]:
+    """Serve an application on loopback and wait for startup before issuing HTTP requests."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    server = ReadyServer(uvicorn.Config(bridge.app, lifespan="on", log_level="warning", log_config=None))
+    server = ReadyServer(uvicorn.Config(app, lifespan="on", log_level="warning", log_config=None))
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     try:
         async with asyncio.timeout(10):
             await server.ready.wait()
-        async with httpx.AsyncClient(trust_env=False) as client:
-            response = await client.get(
-                f"http://127.0.0.1:{port}/v1/info", headers={"Authorization": f"Bearer {TOKEN_MAIN}"}
-            )
-            assert response.status_code == 200
-            assert response.json()["protocol_version"] == "1"
-            response = await client.patch(
-                f"http://127.0.0.1:{port}/v1/messages/a%2Fb",
-                headers={"Authorization": f"Bearer {TOKEN_MAIN}", "Content-Type": "application/json"},
-                content=EDIT_BODY,
-            )
-            assert response.status_code == 200
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+            yield client
     finally:
         server.should_exit = True
         await serving
         sock.close()
+
+
+async def test_uvicorn_serves_the_app(bridge: Harness) -> None:
+    async with live_client(bridge.app) as client:
+        response = await client.get("/v1/info", headers={"Authorization": f"Bearer {TOKEN_MAIN}"})
+        assert response.status_code == 200
+        assert response.json()["protocol_version"] == "1"
+        response = await client.patch(
+            "/v1/messages/a%2Fb",
+            headers={"Authorization": f"Bearer {TOKEN_MAIN}", "Content-Type": "application/json"},
+            content=EDIT_BODY,
+        )
+        assert response.status_code == 200
     assert bridge.messenger.calls[0].message_id == "a/b"
 
 

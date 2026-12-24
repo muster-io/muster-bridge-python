@@ -20,7 +20,8 @@ from conftest import (
     problem_of,
     raising,
 )
-from test_app import DIRECT, PAGE_BODY, PAGE_EDIT_BODY, PageMessenger, page_capabilities
+from test_app import DIRECT, PAGE_BODY, PAGE_EDIT_BODY, PageMessenger, live_client, page_capabilities
+from test_blocks import EDIT_REPLY, EDIT_REPLY_BODY, ReplyMessenger, profiles
 
 from muster_bridge import Bot, BridgeError, Forbidden, Gone, Invalid, MessagePosted, RateLimited, Transient
 from muster_bridge.models import DirectMessageProblem
@@ -62,6 +63,26 @@ async def test_error_classes_become_problems(
     assert problem.get("scope") == scope
     assert problem.get("reason") == reason
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_expired_reply_edit_is_terminal(make_bridge: MakeBridge) -> None:
+    messenger = ReplyMessenger()
+    messenger.edit_error = Gone("Too old.", edit_window_closed=True)
+    bridge = await make_bridge(messenger=messenger, capabilities=profiles())
+    async with live_client(bridge.app) as client:
+        response = await client.patch(
+            EDIT_REPLY,
+            headers={"Authorization": f"Bearer {TOKEN_MAIN}", "Content-Type": "application/json"},
+            content=EDIT_REPLY_BODY,
+        )
+    assert problem_of(response, 404, "gone") == {
+        "title": "Gone",
+        "status": 404,
+        "class": "gone",
+        "reason": "edit_window_closed",
+        "detail": "Too old.",
+    }
+    assert [(call.method, call.message_id) for call in messenger.calls] == [("edit_thread_reply", "r1")]
 
 
 REQUESTS = {

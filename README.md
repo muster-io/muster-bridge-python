@@ -40,8 +40,8 @@ or with the package installed beside uvicorn (`pip install muster-bridge uvicorn
 It listens on `127.0.0.1:18095` (`--listen`), knows the channels `alerts` and `ops` (`--channels`) and the people
 `alice` and `bob` (`--users`), and offers every feature of the protocol, or only those that `BRIDGE_FEATURES` lists:
 `buttons`, `thread_messages`, `direct_messages` (including Pages and `user_lookup` by login), `private_answers`,
-`native_mentions`, `group_mentions`, `everyone_mentions`, `quiet_messages`, `status_color`, `deletion_events` and
-`delete`. With `--push-url` and `--push-secret-file` it pushes its events as well. In another terminal:
+`native_mentions`, `group_mentions`, `everyone_mentions`, `quiet_messages`, `status_color`, `deletion_events`,
+`delete`, `structured_blocks` and `edit_thread_replies`. With `--push-url` and `--push-secret-file` it pushes its events as well. In another terminal:
 
 ```sh
 curl -s -o /dev/null -w '%{http_code}\n' 127.0.0.1:18095/v1/info          # 401: no token
@@ -71,6 +71,8 @@ PASS forbidden_channel
 PASS user_lookup
 PASS direct_message
 PASS direct_message_page
+PASS structured_blocks
+PASS edit_thread_reply
 PASS delete
 PASS poll
 SKIP press: --no-interactive
@@ -158,8 +160,9 @@ reach Muster late.
    Muster sent. Define them with `async def`; a method wrapped by a decorator that returns a coroutine is taken once the
    wrapper is marked with `inspect.markcoroutinefunction` (Python 3.12 or newer). For the features you declare, also
    `UserFinder` (`find_user`, for a `user_lookup` other than `none`), `DirectMessenger` (`send_direct_message`, for
-   `capabilities.direct_messages`), `DirectMessageEditor` (`edit_direct_message`, for `capabilities.direct_messages.pages`)
-   and `Deleter` (`delete_message`, for `capabilities.delete`). `BridgeApp` raises
+   `capabilities.direct_messages`), `DirectMessageEditor` (`edit_direct_message`, for `capabilities.direct_messages.pages`),
+   `ThreadReplyEditor` (`edit_thread_reply`, for `capabilities.edit_thread_replies`) and `Deleter` (`delete_message`,
+   for `capabilities.delete`). `BridgeApp` raises
    `ConfigError` for a configuration whose features lack their methods, or whose `info` would not match the protocol,
    naming every reason. The library validates every request against the models generated from the protocol before it
    calls a method, and every answer before it sends it. For a channel message a `layout` that does not match the
@@ -338,13 +341,63 @@ text = replace_mentions(body, mentions, render_mention)
 assert text == "<@u-alice> <!group:oncall> <!here> @all"  # all is not declared: its link text
 ```
 
+## Ordered blocks
+
+Set `Capabilities(structured_blocks=True)` if the bridge can display ordered blocks. The existing `Messenger`
+methods take the same arguments. Root and test messages expose the ordered view through
+`message.structured_layout`. On a Thread reply or a reply edit use `reply.layout`. A valid Root may also
+have the Compact fields in `message.layout`. Choose one view. Both come from the single JSON member `layout`
+and serialize back to it with `model_dump(mode="json", exclude_unset=True)`.
+
+For a messenger that displays CommonMark, this renders the ordered body with each occurrence's own fallback.
+
+```python
+from muster_bridge import MessageContent, ThreadReplyEditInput, ThreadReplyInput, render_blocks
+
+
+def display(message: MessageContent | ThreadReplyInput | ThreadReplyEditInput) -> str:
+    layout = message.structured_layout if isinstance(message, MessageContent) else message.layout
+    return render_blocks(message.body, layout.blocks if layout else None)
+```
+
+Pass a callback as the third argument to render familiar blocks yourself. It receives a `StructuredBlock` and
+returns text, or `None` to use its `fallback` for just this occurrence. The example's `render_block` handles
+a single inline label. A new kind or format in the middle keeps both neighbors. Iterate `layout.blocks.root`
+in order if you need the typed values. Two occurrences of a kind have different IDs. Escape plain values for
+your messenger. Only `fallback` contains CommonMark. A resolved Alert has its own `resolved_emoji`.
+Use `replace_mentions` with the supplied Mentions, and keep the buttons separate.
+
+For a Root or test show the envelope's `title` linked to `link` with its `emoji` once. The flags
+`show_number` and `show_status_word` describe the heading already supplied. Never add a number or status word.
+If a block is damaged, an ID repeats or a fallback is missing or blank, the library drops the whole layout
+before dispatch. Display `body` once. Required fields still pass validation independently. A Page by direct
+message keeps its own layout and refuses channel blocks.
+
+The complete UTF-8 JSON request for a post, edit, reply or reply edit may use up to 4,194,304 bytes, including
+the escaped layout. The separate limits are `limits.max_body_length` Unicode code points for `body` and
+512 code points for a Root title.
+
+## Editing a Thread reply
+
+Implement the runtime-checkable `ThreadReplyEditor` and set `Capabilities(edit_thread_replies=True)` to serve
+`PATCH /v1/thread-replies/{reply_id}`. This works independently of structured blocks, incoming Thread messages
+and deletion. A bridge that omits the flag keeps its existing methods and serves no reply edits.
+
+In `async def edit_thread_reply(self, bot: str, reply_id: str, reply: ThreadReplyEditInput) -> MessageEdited`,
+look up the original reply by bot and reply ID. Check `reply.channel_id`, the exact parent `reply.message_id`
+and the `reply.thread_ref` returned on posting. Replace the content quietly, without Mentions. An empty
+`reply.buttons` removes earlier buttons. Repeating the same edit succeeds. Never post a replacement.
+
+Raise `Forbidden` when the bot lacks access and `Invalid` for an unknown ID or mismatched address. Raise
+`Gone` for a deleted reply or lost Thread. An expired window raises `Gone("Too old.", edit_window_closed=True)`.
+This returns HTTP 404 with `class` set to `gone` and `reason` set to `edit_window_closed`, ending this edit.
+HTTP 404 alone does not identify a deleted reply.
+
 ## Rendering the layout
 
-A Root message and a test message carry their content twice: as CommonMark in `body`, and as plain-text data in
-`message.layout`, a `Layout`. A bridge renders either `body` or `layout`, never both. A bridge that ignores `layout`
-works as before, and a message without one — a Storm summary, a Thread reply, a Root message that a template of the
-Route renders — is rendered from `body`, so `layout` is `None` and the bridge always keeps that path. Every value of
-`layout` is plain text, never CommonMark: the bridge escapes it for its messenger. A test message has the mark of a test
+For a bridge using the Compact view, Root messages and tests may have plain-text data in `message.layout`,
+a `Layout`. Display it once when supplied. Otherwise render the CommonMark `body`, which is always present.
+Escape Compact values for your messenger. A test message has the mark of a test
 as the first of its `notices`. `LayoutLink.url` is a `str`, as Muster sends it, and may be an IRI. The Owner carries the
 `ref` of its entry in `message.mentions` when the message mentions them, and `None` in an edit.
 
@@ -375,7 +428,7 @@ OWN_ORDER = (
 def render(message: MessageContent | MessageInput) -> str:
     """Render a message for a messenger that reads HTML, from its layout, or from its body when it has none."""
     layout = message.layout
-    if layout is None:
+    if layout is None or message.structured_layout is not None:
         return message.body
 
     def person(who: LayoutPerson) -> str:
@@ -409,8 +462,7 @@ def render(message: MessageContent | MessageInput) -> str:
     return "\n".join(lines)
 ```
 
-A status key that this version of the library does not know — a future spec may add one — makes it answer `invalid`
-to that request, so upgrade the library when Muster's protocol copy changes. The number is a field of its own, because `#N` in text becomes a hashtag in some messengers; `total` is how many Alerts
+An unknown mandatory `status` makes the request `invalid`. An unknown `layout.status.key` drops only the layout. The number is a field of its own, because `#N` in text becomes a hashtag in some messengers; `total` is how many Alerts
 the Alert Group has, so "and K more" counts the ones the message does not list. The buttons stay in `message.buttons`.
 
 ## Checking a bridge
@@ -444,13 +496,19 @@ only entry point; `make help` lists the targets.
 | `make fmt` | formats the code and sorts the imports (ruff) |
 | `make lint` | checks the licence headers, `uv.lock`, and the code with ruff (lint and format) and mypy in strict mode |
 | `make test` | runs the tests with the coverage gate of 90 % of the package (`models.py` excluded) |
+| `make test-corpus` | fetches the [shared Bridge cases](tests/fixtures/profile-blocks/README.md) next to `MUSTER_SPEC_URL`, checks their SHA-256 and replays them |
 | `make generate`, `make generate-check` | generates `src/muster_bridge/models.py` from `api/bridge.yaml`; fails when it is stale |
 | `make spec-check`, `make spec-sync` | compares `api/bridge.yaml` with Muster's; replaces it and regenerates |
 | `make licenses` | fails on a runtime dependency outside MIT, MIT-0, BSD-2-Clause, BSD-3-Clause, Apache-2.0, ISC, PSF-2.0 and MPL-2.0 |
 | `make build` | builds the sdist and the wheel into `dist/` |
-| `make ci` | `lint`, `generate-check`, `spec-check`, `licenses`, `test` and `build`, as a pull request runs them |
-| `make conformance` | installs the built wheel and uvicorn into a fresh virtual environment, runs the example from it with `python -I`, and runs `muster bridge check` from `ghcr.io/muster-io/muster:edge` (`MUSTER_IMAGE`) against it three times: every feature, only `thread_messages`, and interactively with push; then runs the check against `examples/gateway_bridge.py` with `--contact`, interactively |
+| `make ci` | `lint`, `generate-check`, `spec-check`, `licenses`, `test`, `test-corpus` and `build` |
+| `make conformance` | runs `test-corpus`, installs the wheel and uvicorn, then checks the memory example with all four combinations of blocks and reply editing, the interactive push flow and the interactive gateway example using `MUSTER_IMAGE` |
 | `make clean` | removes `bin/`, `dist/`, `.venv/`, the caches and the coverage data |
+
+Use `MUSTER_SPEC_URL=file:///path/to/muster/api/bridge.yaml` for a local copy of the protocol and its
+adjacent cases. Set `MUSTER_IMAGE` to the corresponding checker image. To repeat the six checks with the
+older checker, set `CHECKER_VERSION=0.2.5` and point `MUSTER_IMAGE` to that release. This selects the 19
+steps that checker knows. Current checkers report 21 steps, including `structured_blocks` and `edit_thread_reply`.
 
 ## Contributing, security and licence
 

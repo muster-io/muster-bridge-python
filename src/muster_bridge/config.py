@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
+from muster_bridge.messenger import ThreadReplyEditor
 from muster_bridge.models import Capabilities, Info, InfoEventDelivery, InfoRole, InfoUserLookup, Limits
 from muster_bridge.problems import encode_json, validation_problems
 from muster_bridge.store import MemoryStore, NotificationStore, Store
@@ -230,6 +231,19 @@ def prepare(config: Config, messenger: object) -> Prepared:
         info_body, info, info_problems = _build_info(config, roles)
         problems += info_problems
         direct = info.capabilities.direct_messages if info is not None else None
+        if (
+            info is not None
+            and info.capabilities.edit_thread_replies is True
+            and (
+                not isinstance(messenger, ThreadReplyEditor)
+                or not _has_coroutine(messenger, "edit_thread_reply")
+                or getattr(type(messenger), "edit_thread_reply", None) is ThreadReplyEditor.edit_thread_reply
+            )
+        ):
+            problems.append(
+                "capabilities.edit_thread_replies needs a messenger that implements "
+                "ThreadReplyEditor (edit_thread_reply)"
+            )
         if direct and direct.pages and not _has_coroutine(messenger, "edit_direct_message"):
             problems.append(
                 "capabilities.direct_messages.pages needs a messenger that implements "

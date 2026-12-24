@@ -133,6 +133,7 @@ DECLARED: dict[str, frozenset[str]] = {
     "editMessage": frozenset({"invalid", "forbidden", "gone", "rate_limited", "transient"}),
     "deleteMessage": frozenset({"forbidden", "rate_limited", "transient"}),
     "replyInThread": frozenset({"invalid", "forbidden", "gone", "rate_limited", "transient"}),
+    "editThreadReply": frozenset({"invalid", "forbidden", "gone", "rate_limited", "transient"}),
     "checkChannel": frozenset({"forbidden", "rate_limited", "transient"}),
     "findUsers": frozenset({"invalid", "rate_limited", "transient"}),
     "sendDirectMessage": frozenset({"invalid", "forbidden", "rate_limited", "transient"}),

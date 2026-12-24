@@ -25,7 +25,7 @@ info:
     the messages posted with it and the messages people send to its bot. Muster ignores, without answering, a press or a
     Thread message about a message it did not post through that Connection.
 
-    **Ids in paths.** `message_id` and `channel_id` are opaque strings of up to 512 characters; Muster percent-encodes
+    **Ids in paths.** `message_id`, `reply_id` and `channel_id` are opaque strings of up to 512 characters; Muster percent-encodes
     each as one path segment, and the bridge decodes it.
 
     **Roles.** `info.roles` declares what the bridge is: `messenger`, the default when it declares none, a bridge to a
@@ -62,6 +62,20 @@ info:
     the group or of everyone in the chat, whether or not it declares `native_mentions`. Muster keeps the body within
     `limits.max_body_length` code points; the bridge makes the final cut where its rendered markup needs it — never inside
     an entity, a tag or a surrogate pair — and reports it with `truncated`.
+
+    **Message size.** For `postMessage`, `editMessage`, `replyInThread` and `editThreadReply` the entire UTF-8 JSON
+    request, after escaping and including the optional layout, must fit in 4,194,304 bytes inclusive. The CommonMark
+    body has its own limit of `limits.max_body_length` Unicode code points. Muster uses at most 100,000 for a profile.
+    The plain Root title has its own limit of 512 code points. Show the separate status emoji once.
+
+    **Optional layout.** Validate the mandatory envelope independently, even when ignoring the layout. Reject malformed
+    required data. Isolate the optional layout before strict decoding, then validate the entire layout and every block
+    before displaying anything. When the layout is absent, damaged, unsupported or has a block without a usable
+    fallback, render the complete `body` once. Never mix the body with a partially displayed layout.
+    With `structured_blocks`, render valid `layout.blocks` in order. For an unfamiliar kind or format render just that
+    block's CommonMark `fallback` in its place. Keep the surrounding blocks. Repeated kinds have distinct IDs.
+    Plain fields never contain markup. Only Mention markers referring to the envelope's explicit `mentions` may
+    trigger a Mention. Render the envelope's buttons once. A Page by direct message keeps its separate layout.
 
     **Idempotency.** Every request that creates something carries an `Idempotency-Key` header. The bridge stores each key
     per token — the same key sent with another Connection's token is another request — with its successful (`2xx`)
@@ -276,6 +290,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ThreadReplyPosted'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/Transient'
+  /v1/thread-replies/{reply_id}:
+    parameters:
+    - $ref: '#/components/parameters/ReplyId'
+    patch:
+      operationId: editThreadReply
+      tags:
+      - Threads
+      summary: Replace the content of a Thread reply
+      description: |-
+        Only for a messenger currently advertising `edit_thread_replies`. Use the original Connection and channel,
+        the parent message ID and the Thread reference returned with the reply. Verify that this exact reply belongs
+        there. A repeated edit to the same state succeeds. The edit is Quiet and has no Mentions. An empty button
+        list removes the buttons. Never post a replacement automatically. A deleted reply or lost Thread is `gone`.
+        An expired edit window is `gone` with reason `edit_window_closed`, terminal for this edit. A bare HTTP 404
+        does not establish `gone`. Neither `structured_blocks` nor permission to delete is required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ThreadReplyEditInput'
+      responses:
+        '200':
+          description: Edited.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageEdited'
         '400':
           $ref: '#/components/responses/Invalid'
         '401':
@@ -621,6 +675,15 @@ components:
         type: string
         minLength: 1
         maxLength: 512
+    ReplyId:
+      name: reply_id
+      in: path
+      required: true
+      description: The exact opaque `message_id` returned by `replyInThread`, percent-encoded as one path segment.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 512
     ChannelId:
       name: channel_id
       in: path
@@ -821,6 +884,12 @@ components:
       type: object
       description: The optional features of the bridge. A missing member means the feature is not offered.
       properties:
+        structured_blocks:
+          type: boolean
+          description: The bridge renders ordered blocks on Root messages, tests and Thread replies. Independent of editing.
+        edit_thread_replies:
+          type: boolean
+          description: The bridge can edit a specific Thread reply. Independent of structured blocks and deletion.
         buttons:
           type: object
           description: The bridge shows buttons and reports presses on them.
@@ -1050,11 +1119,11 @@ components:
       - test
     MessageContent:
       type: object
-      description: The envelope of a message. A Root message and a test message also carry `layout`, the same content
-        as `body` as plain-text data; a bridge renders either `body` or `layout`, and a bridge that ignores `layout`
-        is unaffected. A message without `layout` is rendered from `body`, always — a Storm summary, a Root message
-        whose Route renders it with a Root message template or a line template of its own, or with Muster's fallback
-        template, whose content only `body` holds, or a message of an earlier version of Muster.
+      description: |-
+        Root messages and tests always have a full CommonMark body. A faithful Compact layout may accompany it.
+        When that layout would reveal a hidden value or misrepresent the message, send only the new structured
+        form to a bridge offering `structured_blocks` and omit the layout for an older bridge. Storm summaries
+        and earlier senders can omit the layout.
       required:
       - status
       - color
@@ -1077,7 +1146,9 @@ components:
           maxLength: 8
         title:
           type: string
-          description: '`#N` and the Alert Group''s title, plain text; shown as the heading and linked to `link`.'
+          description: |-
+            The complete visible heading in plain text, linked to `link`. The number appears only where the heading
+            includes it. Never append it or a status word to a custom title. The status emoji is supplied separately.
           minLength: 1
           maxLength: 512
         link:
@@ -1091,15 +1162,206 @@ components:
           items:
             $ref: '#/components/schemas/Button'
         layout:
-          $ref: '#/components/schemas/Layout'
+          $ref: '#/components/schemas/ChannelLayout'
+    ChannelLayout:
+      description: Either a complete Compact projection, optionally extended with blocks, or only the new projection.
+      x-go-type: Layout
+      oneOf:
+      - $ref: '#/components/schemas/Layout'
+      - $ref: '#/components/schemas/StructuredRootLayout'
     Layout:
+      description: |-
+        A complete Compact projection. When blocks are included, both visibility flags accompany them.
+        Render either the ordered blocks or the old fields. Do not concatenate them.
+      allOf:
+      - $ref: '#/components/schemas/CompactLayout'
+      - type: object
+        not:
+          allOf:
+          - required: [blocks]
+          - not:
+              required: [show_number, show_status_word]
+        properties:
+          blocks:
+            $ref: '#/components/schemas/StructuredBlocks'
+          show_number:
+            type: boolean
+            description: Whether the composed heading includes the Alert Group number.
+          show_status_word:
+            type: boolean
+            description: Whether the status word is visible. A hidden word stays available as data in Compact.
+    PageLayout:
+      description: A direct Page uses only the Compact fields and the fixed Page order.
+      x-go-type: Layout
+      allOf:
+      - $ref: '#/components/schemas/CompactLayout'
+      not:
+        anyOf:
+        - required: [blocks]
+        - required: [show_number]
+        - required: [show_status_word]
+    StructuredRootLayout:
+      type: object
+      additionalProperties: false
+      description: |-
+        The ordered form when a Compact projection would be misleading or disclose hidden data. Render the
+        mandatory heading from the envelope, without adding a number or status word. The display flags describe
+        the composition of that heading. They never request insertion of extra text.
+      required: [blocks, show_number, show_status_word]
+      properties:
+        blocks:
+          $ref: '#/components/schemas/StructuredBlocks'
+        show_number:
+          type: boolean
+        show_status_word:
+          type: boolean
+    ThreadLayout:
+      type: object
+      additionalProperties: false
+      description: Ordered content of a Thread reply. It has no Root heading or status.
+      required: [blocks]
+      properties:
+        blocks:
+          $ref: '#/components/schemas/StructuredBlocks'
+    StructuredBlocks:
+      type: array
+      minItems: 1
+      description: |-
+        Visible body content in display order. The Root heading and envelope buttons are separate.
+        Each occurrence must have a distinct ID. The entire array must be usable before rendering any of it.
+      items:
+        $ref: '#/components/schemas/StructuredBlock'
+    StructuredBlock:
+      type: object
+      description: |-
+        A single visible occurrence. The kind is open. A reader can render its typed fields when it recognizes
+        the kind and format, otherwise it uses the complete CommonMark fallback for this occurrence.
+        The only markup field is fallback. A missing or blank fallback invalidates the entire layout.
+        Omit hidden values, settings, template sources and internal IDs. Use a distinct occurrence even if two
+        Labels blocks have the same kind and format.
+      required: [id, kind, format, fallback]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          description: Stable occurrence ID within this message.
+        kind:
+          type: string
+          minLength: 1
+          description: An open name such as labels, annotations, information, alerts, text or service.
+        format:
+          type: string
+          minLength: 1
+          description: An open display hint such as plain, inline, or a selected Alert format.
+        fallback:
+          type: string
+          minLength: 1
+          pattern: '\S'
+          description: CommonMark for this block only, with the same links and visible data as its typed fields.
+        origin:
+          type: string
+          description: The selected source of visible values, for example group, common or aggregate.
+        caption:
+          type: string
+        text:
+          type: string
+          description: Plain visible text, preserving line breaks.
+        bold:
+          type: boolean
+        bold_names:
+          type: boolean
+        fields:
+          type: array
+          items:
+            $ref: '#/components/schemas/LayoutField'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredItem'
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredRow'
+        firing_count:
+          type: integer
+          minimum: 0
+        resolved_count:
+          type: integer
+          minimum: 0
+        resolved_style:
+          type: string
+          description: How to mark resolved rows, including a strike on every visible line where selected.
+        links:
+          type: array
+          items:
+            $ref: '#/components/schemas/LayoutLink'
+    StructuredItem:
+      type: object
+      description: A visible label or annotation. A count replaces the values when the display shows only a count.
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: The displayed name or alias.
+        count:
+          type: integer
+          minimum: 0
+        remaining:
+          type: integer
+          minimum: 0
+          description: Number of additional values reported by a visible remainder.
+        values:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredValue'
+    StructuredValue:
+      type: object
+      required: [value]
+      properties:
+        value:
+          type: string
+          description: A visible plain value, including an explicitly empty string.
+        links:
+          type: array
+          description: Links belonging to this exact value.
+          items:
+            $ref: '#/components/schemas/LayoutLink'
+    StructuredRow:
+      type: object
+      description: |-
+        Visible differences for one Alert. A custom line replaces the labels and annotations it supersedes.
+        A resolved row carries its own pinned resolved emoji even while the Alert Group is firing.
+      required: [resolved]
+      properties:
+        resolved:
+          type: boolean
+        resolved_emoji:
+          type: string
+          minLength: 1
+          description: Required for a resolved Alert. Use this instead of the Root status emoji.
+        line:
+          type: string
+        labels:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredItem'
+        annotations:
+          type: array
+          items:
+            $ref: '#/components/schemas/StructuredItem'
+        links:
+          type: array
+          description: Links belonging to the whole row.
+          items:
+            $ref: '#/components/schemas/LayoutLink'
+    CompactLayout:
       type: object
       description: |-
         The content of a Root message, test message or Page as structured data, for a bridge that renders it natively
         instead of rendering `body`: the same content, its movable blocks in the order `order` gives, without the
         buttons, which stay in `buttons`.
-        Muster sends it only when this is the whole content: a Root message that a Route's own Root message template
-        or line template, or Muster's fallback template, renders has no `layout`, and the bridge renders its `body`.
+        Muster sends this form only when it represents the whole content. A Route's own Root message template,
+        a custom line template or the fallback template can preclude this projection.
         A test message has the mark of a test as its first notice, as `body` has it first.
         Every value is plain text, never CommonMark — the bridge escapes it for its messenger — and alert data in it
         cannot mention anyone. When Muster shortens a Root message or test message to `limits.max_body_length`,
@@ -1187,7 +1449,7 @@ components:
           - type: 'null'
         notices:
           type: array
-          description: For a Page, the lines around the title and link in the order described in `Layout`.
+          description: For a Page, the lines around the title and link in the order described in `CompactLayout`.
             For other messages, the notices that apply, such as "Reopened ×2", then the footer — who snoozed or resolved the
             Alert Group, or why it resolved — each as a line. Who acknowledged it is `owner`, not a line, and
             "Escalation chains stopped" after an acknowledgement that stopped them is the last line; the Assignees are
@@ -1228,7 +1490,7 @@ components:
           - resolved
         word:
           type: string
-          description: The status as a word, such as "Firing", in the recipient's language for a Page
+          description: The nonempty status word, such as "Firing", in the recipient's language for a Page
             and the Route's language for other messages.
     LayoutBlock:
       type: string
@@ -1495,6 +1757,37 @@ components:
         notify:
           type: boolean
           description: Loud (`true`) or Quiet (`false`).
+        layout:
+          $ref: '#/components/schemas/ThreadLayout'
+    ThreadReplyEditInput:
+      type: object
+      additionalProperties: false
+      required: [channel_id, message_id, thread_ref, body, buttons]
+      properties:
+        channel_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The original channel of the parent message.
+        message_id:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The original parent message ID from the path of `replyInThread`.
+        thread_ref:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: The opaque Thread reference returned when this reply was posted.
+        body:
+          type: string
+          description: Complete CommonMark content within `limits.max_body_length`. No Mention markers.
+        buttons:
+          type: array
+          items:
+            $ref: '#/components/schemas/Button'
+        layout:
+          $ref: '#/components/schemas/ThreadLayout'
     ThreadReplyPosted:
       type: object
       required:
@@ -1507,7 +1800,7 @@ components:
           type: string
           minLength: 1
           maxLength: 512
-          description: The reply; presses on its buttons name it.
+          description: The reply. Button presses name it and `editThreadReply` uses it as `reply_id`.
         thread_ref:
           type: string
           minLength: 1
@@ -1576,7 +1869,7 @@ components:
           minLength: 1
           maxLength: 2000
         layout:
-          $ref: '#/components/schemas/Layout'
+          $ref: '#/components/schemas/PageLayout'
           description: Present only for Pages. The title, number, status, notices and link carry the short Page.
         buttons:
           type: array
@@ -1600,7 +1893,7 @@ components:
           minLength: 1
           maxLength: 2000
         layout:
-          $ref: '#/components/schemas/Layout'
+          $ref: '#/components/schemas/PageLayout'
     DirectMessageSent:
       type: object
       required:

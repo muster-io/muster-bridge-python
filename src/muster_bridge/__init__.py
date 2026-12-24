@@ -9,6 +9,14 @@ for a quick start.
 """
 
 from muster_bridge.app import BridgeApp, ClosedError
+from muster_bridge.blocks import (
+    Layout,
+    MessageContent,
+    MessageInput,
+    ThreadReplyEditInput,
+    ThreadReplyInput,
+    render_blocks,
+)
 from muster_bridge.config import Bot, Config, ConfigError, PushTarget
 from muster_bridge.events import InvalidEventError, NotOfferedError, UnknownBotError, UnknownNotificationError
 from muster_bridge.gateway import AcknowledgedNotification, Gateway
@@ -20,6 +28,7 @@ from muster_bridge.messenger import (
     EventType,
     Messenger,
     ReportedEvent,
+    ThreadReplyEditor,
     UserFinder,
     idempotency_key,
 )
@@ -40,7 +49,6 @@ from muster_bridge.models import (
     InfoEventDelivery,
     InfoRole,
     InfoUserLookup,
-    Layout,
     LayoutAlerts,
     LayoutAlertValue,
     LayoutBlock,
@@ -55,9 +63,7 @@ from muster_bridge.models import (
     Link,
     Mention,
     MentionKind,
-    MessageContent,
     MessageEdited,
-    MessageInput,
     MessageKind,
     MessagePosted,
     NotificationAction,
@@ -66,7 +72,13 @@ from muster_bridge.models import (
     NotificationSent,
     Person,
     Status,
-    ThreadReplyInput,
+    StructuredBlock,
+    StructuredBlocks,
+    StructuredItem,
+    StructuredRootLayout,
+    StructuredRow,
+    StructuredValue,
+    ThreadLayout,
     ThreadReplyPosted,
 )
 from muster_bridge.problems import BridgeError, Forbidden, Gone, Invalid, RateLimited, Transient
@@ -154,6 +166,15 @@ __all__ = [
     "Store",
     "StoredAnswer",
     "StoredEvent",
+    "StructuredBlock",
+    "StructuredBlocks",
+    "StructuredItem",
+    "StructuredRootLayout",
+    "StructuredRow",
+    "StructuredValue",
+    "ThreadLayout",
+    "ThreadReplyEditInput",
+    "ThreadReplyEditor",
     "ThreadReplyInput",
     "ThreadReplyPosted",
     "Transient",
@@ -162,5 +183,6 @@ __all__ = [
     "UnknownNotificationError",
     "UserFinder",
     "idempotency_key",
+    "render_blocks",
     "replace_mentions",
 ]

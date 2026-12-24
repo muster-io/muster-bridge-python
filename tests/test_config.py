@@ -32,8 +32,11 @@ from muster_bridge import (
     InfoRole,
     Limits,
     MemoryStore,
+    MessageEdited,
     Messenger,
     PushTarget,
+    ThreadReplyEditInput,
+    ThreadReplyEditor,
 )
 from muster_bridge.config import ParsedTarget, SystemClock
 
@@ -67,6 +70,19 @@ def minimal_config(**changes: Any) -> Config:
         limits=Limits(max_body_length=4000, edit_max_age_seconds=None),
     )
     return dataclasses.replace(config, **changes)
+
+
+def test_advertised_reply_edits_need_an_async_editor() -> None:
+    class SyncEditor(MinimalMessenger):
+        def edit_thread_reply(self, bot: str, reply_id: str, reply: ThreadReplyEditInput) -> MessageEdited:
+            return MessageEdited()
+
+    config = minimal_config(capabilities=Capabilities(edit_thread_replies=True))
+    assert not isinstance(MinimalMessenger(), ThreadReplyEditor)
+    for editor in (MinimalMessenger(), SyncEditor()):
+        assert refusal(config, editor) == (
+            "capabilities.edit_thread_replies needs a messenger that implements ThreadReplyEditor (edit_thread_reply)"
+        )
 
 
 def test_pyproject_declares_the_distribution() -> None:
