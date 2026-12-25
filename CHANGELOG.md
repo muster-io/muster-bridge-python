@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/muster-io/muster-bridge-python/compare/v0.1.3...v0.1.4) (2026-12-25)
+
+
+### Features
+
+* **bridge:** support structured messages and optional Thread editing in the Python SDK ([#46](https://github.com/muster-io/muster-bridge-python/issues/46)) ([1eb97ba](https://github.com/muster-io/muster-bridge-python/commit/1eb97ba3ce4e0971c4d0f3a96d89483cbd8938e8))
+
 ## [0.1.3](https://github.com/muster-io/muster-bridge-python/compare/v0.1.2...v0.1.3) (2026-12-22)
 
 
