@@ -10,7 +10,8 @@ Muster, muster bridge check or a person with curl can try the Bridge protocol wi
 
 It offers every feature, or with BRIDGE_FEATURES only those it lists, comma-separated: buttons, thread_messages,
 direct_messages (including Pages and user_lookup login), private_answers, native_mentions, group_mentions,
-everyone_mentions (channel and here), quiet_messages, status_color, deletion_events and delete. Outside the protocol it
+everyone_mentions (channel and here), quiet_messages, status_color, deletion_events, delete, structured_blocks and
+edit_thread_replies. Outside the protocol it
 serves POST /demo/press {"message_id", "user"}, which presses the first button of the message as the person with that
 login. Unlike the protocol, which needs the token, it has no authentication of its own: the example listens on
 loopback by default.
@@ -54,6 +55,7 @@ from muster_bridge import (
     EditDirectMessageInput,
     Forbidden,
     Gone,
+    Invalid,
     Limits,
     Mention,
     MentionKind,
@@ -65,8 +67,11 @@ from muster_bridge import (
     Person,
     PushTarget,
     ReportedEvent,
+    StructuredBlock,
+    ThreadReplyEditInput,
     ThreadReplyInput,
     ThreadReplyPosted,
+    render_blocks,
     replace_mentions,
 )
 
@@ -83,6 +88,8 @@ FEATURES = (
     "status_color",
     "deletion_events",
     "delete",
+    "structured_blocks",
+    "edit_thread_replies",
 )
 EVERYONE_MENTIONS = [
     CapabilitiesEveryoneMention.EveryoneMentionChannel,
@@ -162,24 +169,49 @@ def capabilities(on: set[str]) -> Capabilities:
         status_color=True if "status_color" in on else None,
         delete=CapabilitiesDelete(max_age_seconds=None) if "delete" in on else None,
         deletion_events=True if "deletion_events" in on else None,
+        structured_blocks=True if "structured_blocks" in on else None,
+        edit_thread_replies=True if "edit_thread_replies" in on else None,
     )
+
+
+def render_block(block: StructuredBlock) -> str | None:
+    """Show a single plain label directly. Keep the supplied CommonMark for richer or unfamiliar blocks."""
+    if (block.kind, block.format) != ("labels", "inline") or not block.items or len(block.items) != 1:
+        return None
+    if block.model_fields_set - {"id", "kind", "format", "fallback", "items", "origin"}:
+        return None
+    item = block.items[0]
+    if item.count is not None or item.remaining is not None or not item.values or len(item.values) != 1:
+        return None
+    value = item.values[0]
+    if value.links or not item.name or not value.value or "muster-mention:" in item.name + value.value:
+        return None
+    return f"{item.name}: {value.value}"
+
+
+def display_body(message: MessageContent | ThreadReplyInput | ThreadReplyEditInput) -> str:
+    """Choose the ordered projection when present and the complete body otherwise."""
+    layout = message.structured_layout if isinstance(message, MessageContent) else message.layout
+    return render_blocks(message.body, layout.blocks if layout else None, render_block)
 
 
 @dataclass
 class Message:
     """A message of the bot, or a reply in the Thread of its root."""
 
+    bot: str
     channel: str
     title: str
     body: str
     buttons: list[Button]
     root: str | None = None
+    parent: str | None = None
     deleted: bool = False
 
 
 @dataclass
 class MemoryChat:
-    """A messenger that also implements UserFinder, DirectMessenger, DirectMessageEditor and Deleter.
+    """A messenger with ThreadReplyEditor, UserFinder, DirectMessenger, DirectMessageEditor and Deleter.
 
     Pages and their answers stay separate from channel messages. A random prefix keeps ids unique across restarts.
     """
@@ -202,52 +234,92 @@ class MemoryChat:
         if message.channel_id not in self.channels:
             raise Forbidden("The bot has not joined this channel.")
         message_id = self._next_id()
-        self.messages[message_id] = Message(message.channel_id, message.title, message.body, message.buttons)
+        body = display_body(message)
+        self.messages[message_id] = Message(bot, message.channel_id, message.title, body, message.buttons)
         log.info(
-            "message posted: bot=%s message_id=%s channel=%s kind=%s status=%s title=%r body=%r buttons=%s",
+            "message posted: bot=%s message_id=%s channel=%s kind=%s status=%s emoji=%s title=%r "
+            "blocks=%s body=%r buttons=%s",
             bot,
             message_id,
             message.channel_id,
             message.kind.value,
             message.status.value,
+            message.emoji,
             message.title,
-            self._mentions(message.body, message.mentions),
+            message.structured_layout is not None,
+            self._mentions(body, message.mentions),
             labels(message.buttons),
         )
         return MessagePosted(message_id=message_id)
 
     async def edit_message(self, bot: str, message_id: str, content: MessageContent) -> MessageEdited:
         """Replace a message with the content."""
-        message = self._find(message_id)
-        message.title, message.body, message.buttons = content.title, content.body, content.buttons
+        message = self._find(bot, message_id)
+        if message.root is not None:
+            raise Invalid("Use editThreadReply to edit a Thread reply.")
+        message.title, message.body, message.buttons = content.title, display_body(content), content.buttons
         log.info(
-            "message edited: bot=%s message_id=%s status=%s title=%r body=%r buttons=%s",
+            "message edited: bot=%s message_id=%s status=%s emoji=%s title=%r blocks=%s body=%r buttons=%s",
             bot,
             message_id,
             content.status.value,
+            content.emoji,
             content.title,
-            content.body,
+            content.structured_layout is not None,
+            message.body,
             labels(content.buttons),
         )
         return MessageEdited()
 
     async def reply_in_thread(self, bot: str, message_id: str, reply: ThreadReplyInput) -> ThreadReplyPosted:
         """Post a reply in the Thread of a message, which is its root's Thread for a reply."""
-        parent = self._find(message_id)
+        parent = self._find(bot, message_id)
         root = parent.root or message_id
+        if parent.root is not None:
+            self._find(bot, root)
         reply_id = self._next_id()
-        self.messages[reply_id] = Message(parent.channel, "", reply.body, reply.buttons, root=root)
+        body = display_body(reply)
+        self.messages[reply_id] = Message(bot, parent.channel, "", body, reply.buttons, root=root, parent=message_id)
         thread_ref = f"t-{root}"
         log.info(
-            "thread reply posted: bot=%s message_id=%s thread_ref=%s notify=%s body=%r buttons=%s",
+            "thread reply posted: bot=%s message_id=%s thread_ref=%s notify=%s blocks=%s body=%r buttons=%s",
             bot,
             reply_id,
             thread_ref,
             reply.notify,
-            self._mentions(reply.body, reply.mentions),
+            reply.layout is not None,
+            self._mentions(body, reply.mentions),
             labels(reply.buttons),
         )
         return ThreadReplyPosted(message_id=reply_id, thread_ref=thread_ref)
+
+    async def edit_thread_reply(self, bot: str, reply_id: str, reply: ThreadReplyEditInput) -> MessageEdited:
+        """Quietly replace the content and buttons at the original reply address."""
+        await self.check_channel(bot, reply.channel_id)
+        message = self.messages.get(reply_id)
+        if (
+            message is None
+            or message.root is None
+            or message.bot != bot
+            or message.channel != reply.channel_id
+            or message.parent != reply.message_id
+            or reply.thread_ref != f"t-{message.root}"
+        ):
+            raise Invalid("This address does not identify the reply.")
+        self._find(bot, reply_id)
+        self._find(bot, reply.message_id)
+        self._find(bot, message.root)
+        message.body, message.buttons = display_body(reply), reply.buttons
+        log.info(
+            "thread reply edited: bot=%s message_id=%s thread_ref=%s notify=False blocks=%s body=%r buttons=%s",
+            bot,
+            reply_id,
+            reply.thread_ref,
+            reply.layout is not None,
+            message.body,
+            labels(message.buttons),
+        )
+        return MessageEdited()
 
     async def check_channel(self, bot: str, channel_id: str) -> str:
         """Return the channel's name, its id here."""
@@ -319,7 +391,7 @@ class MemoryChat:
 
     async def delete_message(self, bot: str, message_id: str) -> None:
         """Delete a message of the bot."""
-        self._find(message_id).deleted = True
+        self._find(bot, message_id).deleted = True
         log.info("message deleted: bot=%s message_id=%s", bot, message_id)
 
     async def demo_press(self, request: Request, bridge: BridgeApp) -> Response:
@@ -364,9 +436,9 @@ class MemoryChat:
             log.info("button pressed: bot=%s message_id=%s person=%s label=%r", BOT, message_id, login, button.label)
         return Response(status_code=HTTPStatus.NO_CONTENT)
 
-    def _find(self, message_id: str) -> Message:
+    def _find(self, bot: str, message_id: str) -> Message:
         message = self.messages.get(message_id)
-        if message is None or message.deleted:
+        if message is None or message.bot != bot or message.deleted:
             raise Gone("No message has this id.")
         return message
 

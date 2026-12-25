@@ -25,6 +25,15 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Router
 
+from muster_bridge.blocks import (
+    STRUCTURED_KEYS,
+    MessageContent,
+    MessageInput,
+    ThreadReplyEditInput,
+    ThreadReplyInput,
+    attach_layout,
+    layout_mismatch,
+)
 from muster_bridge.config import PUSH_KEY_PREFIX, ConfigError, SystemClock, parse_push_target, prepare, to_json_object
 from muster_bridge.events import (
     MAX_THREAD_TEXT,
@@ -39,6 +48,7 @@ from muster_bridge.events import (
     valid_direct_id,
 )
 from muster_bridge.gateway import AcknowledgedNotification
+from muster_bridge.mentions import replace_mentions
 from muster_bridge.messenger import bind_idempotency_key, unbind_idempotency_key
 from muster_bridge.models import (
     AnswerInput,
@@ -52,12 +62,11 @@ from muster_bridge.models import (
     EditDirectMessageInput,
     EditDirectMessageParameters,
     EditMessageParameters,
+    EditThreadReplyParameters,
     EventBatch,
     FindUsersParameters,
     InfoRole,
-    MessageContent,
     MessageEdited,
-    MessageInput,
     MessagePosted,
     NotificationInput,
     NotificationSent,
@@ -65,7 +74,6 @@ from muster_bridge.models import (
     PersonList,
     PollEventsParameters,
     ReplyInThreadParameters,
-    ThreadReplyInput,
     ThreadReplyPosted,
 )
 from muster_bridge.problems import (
@@ -102,19 +110,22 @@ if TYPE_CHECKING:
 
     from muster_bridge.config import Clock, Config, PushTarget
     from muster_bridge.gateway import Gateway
-    from muster_bridge.messenger import Deleter, DirectMessageEditor, DirectMessenger, EventType, Messenger, UserFinder
+    from muster_bridge.messenger import (
+        Deleter,
+        DirectMessageEditor,
+        DirectMessenger,
+        EventType,
+        Messenger,
+        ThreadReplyEditor,
+        UserFinder,
+    )
     from muster_bridge.models import Button, CapabilitiesButtons
     from muster_bridge.store import NotificationStore
 
 __all__ = ["BridgeApp", "ClosedError"]
 
 MAX_REQUEST_BYTES = 4 << 20
-"""The library's cap on a request body, which leaves room for any max_body_length it accepts.
-
-The layout repeats the body's content, and Muster's JSON escaping writes up to 6 bytes for one character (\\u003c for
-<, >, &, U+2028 and control characters). At a max_body_length of 100000 that is about 600 KB per copy of the content
-and so about 1.2 MB per request with the body and the layout, which already exceeds 1 MiB; 4 MiB leaves a wide margin.
-"""
+"""Maximum original JSON size in bytes, including layout and escaping, before decoding."""
 MAX_CHANNEL_NAME = 200
 MAX_NOTIFICATION_ID = 512
 KEY_CLAIM_TTL = timedelta(minutes=2)
@@ -124,6 +135,7 @@ _IDEMPOTENCY_KEY = re.compile(r"[!-~]{1,255}")
 _MISMATCH = "The request does not match api/bridge.yaml: "
 
 _M = TypeVar("_M", bound=BaseModel)
+_ABSENT = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +176,7 @@ OPERATIONS = (
         ThreadReplyPosted,
         idempotent=True,
     ),
+    Operation("editThreadReply", "PATCH", "/v1/thread-replies/{reply_id}", HTTPStatus.OK, MessageEdited),
     Operation("checkChannel", "POST", "/v1/channels/{channel_id}/check", HTTPStatus.OK, ChannelCheck),
     Operation("findUsers", "GET", "/v1/users", HTTPStatus.OK, PersonList),
     Operation(
@@ -234,7 +247,7 @@ class _Call:
             where = "path" if name == self.op.param else "query"
             raise _Refusal("invalid", f"{_MISMATCH}parameter {name} in {where}: {first['msg']}.") from None
 
-    async def body(self, model: type[_M], log: logging.Logger | None = None) -> _M:
+    async def body(self, model: type[_M], log: logging.Logger | None = None, *, structured: bool = False) -> _M:
         """Return the body of the request, at most 4 MiB, validated with the model, or refuse it.
 
         A layout that does not match the specification, or that is null, is dropped for a message and logged, and the
@@ -256,60 +269,43 @@ class _Call:
             raise _Refusal("invalid", f"{_MISMATCH}body: value is required but missing.")
         if self.request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
             raise _Refusal("invalid", f"{_MISMATCH}body: header Content-Type is not application/json.")
+        return self._decode(model, bytes(data), log, structured=structured)
+
+    def _decode(self, model: type[_M], data: bytes, log: logging.Logger | None, *, structured: bool) -> _M:
+        # Pages must stay distinct from Account link codes. Only the four channel operations
+        # can recover from an invalid layout. Validate their mandatory content on its own.
+        layout: object = _ABSENT
+        page = issubclass(model, (DirectMessageInput, EditDirectMessageInput))
+        if page or issubclass(model, (MessageContent, ThreadReplyInput, ThreadReplyEditInput)):
+            try:
+                raw = json.loads(data.decode())
+            except (ValueError, RecursionError):
+                raise _Refusal("invalid", f"{_MISMATCH}body: Invalid JSON.") from None
+            if isinstance(raw, dict) and "layout" in raw:
+                if page:
+                    if isinstance(raw["layout"], dict) and not STRUCTURED_KEYS.isdisjoint(raw["layout"]):
+                        raise _Refusal("invalid", f"{_MISMATCH}body /layout: channel fields on a Page.")
+                else:
+                    layout = raw.pop("layout")
+                    data = json.dumps(raw).encode()
         try:
-            parsed = model.model_validate_json(bytes(data), strict=True)
+            parsed = model.model_validate_json(data, strict=True)
         except ValidationError as error:
-            errors = error.errors(include_url=False, include_input=False, include_context=False)
-            first = errors[0]
-            if issubclass(model, MessageContent) and all(e["loc"][:1] == ("layout",) for e in errors):
-                reason = f"{json_pointer(first['loc'])}: {first['msg']}"
-                raw = json.loads(bytes(data))
-                del raw["layout"]
-                parsed = model.model_validate_json(json.dumps(raw), strict=True)
-                self._drop_layout(parsed, reason, log)
-                return parsed
+            first = error.errors(include_url=False, include_input=False, include_context=False)[0]
             pointer = json_pointer(first["loc"])
             where = f"body {pointer}" if pointer else "body"
             raise _Refusal("invalid", f"{_MISMATCH}{where}: {first['msg']}.") from None
-        if isinstance(parsed, MessageContent) and (mismatch := layout_mismatch(parsed)):
-            self._drop_layout(parsed, mismatch, log)
+        if layout is not _ABSENT and isinstance(parsed, (MessageContent, ThreadReplyInput, ThreadReplyEditInput)):
+            reason = attach_layout(parsed, layout, structured=structured)
+            if reason and log is not None:
+                log.warning(
+                    "the layout of a message was dropped and the message accepted without it: operation=%s bot=%s "
+                    "reason=%s",
+                    self.op.op_id,
+                    self.bot,
+                    reason,
+                )
         return parsed
-
-    def _drop_layout(self, message: BaseModel, reason: str, log: logging.Logger | None) -> None:
-        """Remove the layout of a message and log why, never with any of the message's content."""
-        content = cast("MessageContent", message)
-        content.layout = None
-        content.model_fields_set.discard("layout")
-        if log is not None:
-            log.warning(
-                "the layout of a message was dropped and the message accepted without it: operation=%s bot=%s "
-                "reason=%s",
-                self.op.op_id,
-                self.bot,
-                reason,
-            )
-
-
-def layout_mismatch(message: MessageContent | DirectMessageInput | EditDirectMessageInput) -> str | None:
-    """Return where and why the layout of a message breaks a rule of the specification that the models do not check.
-
-    The models give an absent field and a null one the same value, which the fields set tell apart, and take the
-    blocks of an order more than once, which uniqueItems forbids.
-    """
-    if "layout" in message.model_fields_set and message.layout is None:
-        return "/layout: must be absent, not null"
-    layout = message.layout
-    if layout is None:
-        return None
-    if "order" in layout.model_fields_set and layout.order is None:
-        return "/layout/order: must be absent, not null"
-    if layout.order is not None and len(set(layout.order)) != len(layout.order):
-        return "/layout/order: the items are not unique"
-    people = [("owner", layout.owner), *((f"assignees/{i}", who) for i, who in enumerate(layout.assignees))]
-    for where, who in people:
-        if who is not None and "team" in who.model_fields_set and who.team is None:
-            return f"/layout/{where}/team: must be absent, not null"
-    return None
 
 
 def check_buttons(buttons: Sequence[Button], capabilities: CapabilitiesButtons | None) -> str | None:
@@ -368,6 +364,7 @@ class BridgeApp:
         self._info = prepared.info
         direct = self._info.capabilities.direct_messages
         self._pages = direct is not None and direct.pages is True
+        self._structured = self._info.capabilities.structured_blocks is True
         self._info_body = prepared.info_body
         self._store = prepared.store
         self._log = prepared.logger
@@ -387,6 +384,7 @@ class BridgeApp:
             "editMessage": self._edit_message,
             "deleteMessage": self._delete_message,
             "replyInThread": self._reply_in_thread,
+            "editThreadReply": self._edit_thread_reply,
             "checkChannel": self._check_channel,
             "findUsers": self._find_users,
             "sendDirectMessage": self._send_direct_message,
@@ -616,6 +614,8 @@ class BridgeApp:
         capabilities = self._info.capabilities
         if op.op_id not in _ROLE_FREE and InfoRole.messenger not in self._roles:
             return False
+        if op.op_id == "editThreadReply":
+            return capabilities.edit_thread_replies is True
         if op.op_id == "deleteMessage":
             return capabilities.delete is not None
         if op.op_id == "findUsers":
@@ -922,13 +922,13 @@ class BridgeApp:
             raise _Refusal("invalid", detail)
 
     async def _post_message(self, call: _Call) -> object:
-        message = await call.body(MessageInput, self._log)
+        message = await call.body(MessageInput, self._log, structured=self._structured)
         self._check_content(message.body, message.buttons)
         return await self._messenger.post_message(call.bot, message)
 
     async def _edit_message(self, call: _Call) -> object:
         message_id = call.params(EditMessageParameters).message_id
-        content = await call.body(MessageContent, self._log)
+        content = await call.body(MessageContent, self._log, structured=self._structured)
         self._check_content(content.body, content.buttons)
         return await self._messenger.edit_message(call.bot, message_id, content)
 
@@ -943,9 +943,17 @@ class BridgeApp:
 
     async def _reply_in_thread(self, call: _Call) -> object:
         message_id = call.params(ReplyInThreadParameters).message_id
-        reply = await call.body(ThreadReplyInput)
+        reply = await call.body(ThreadReplyInput, self._log, structured=self._structured)
         self._check_content(reply.body, reply.buttons)
         return await self._messenger.reply_in_thread(call.bot, message_id, reply)
+
+    async def _edit_thread_reply(self, call: _Call) -> object:
+        reply_id = call.params(EditThreadReplyParameters).reply_id
+        reply = await call.body(ThreadReplyEditInput, self._log, structured=self._structured)
+        self._check_content(reply.body, reply.buttons)
+        if replace_mentions(reply.body, [], None) != reply.body:
+            raise _Refusal("invalid", "A Thread reply edit cannot contain Mention markers.")
+        return await cast("ThreadReplyEditor", self._messenger).edit_thread_reply(call.bot, reply_id, reply)
 
     async def _check_channel(self, call: _Call) -> object:
         channel_id = call.params(CheckChannelParameters).channel_id

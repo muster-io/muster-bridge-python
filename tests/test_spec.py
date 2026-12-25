@@ -41,6 +41,7 @@ from openapi_core.testing import MockRequest, MockResponse
 from openapi_core.validation.request.exceptions import InvalidRequestBody, MissingRequiredParameter
 from openapi_core.validation.response.exceptions import InvalidData
 from test_app import PAGE_BODY, PAGE_EDIT_BODY, PageMessenger, page_capabilities
+from test_blocks import BLOCKS, DAMAGED, EDIT_REPLY, EDIT_REPLY_BODY, ReplyMessenger, profile_layout, profiles
 from test_layout import LAYOUT, with_layout
 
 from muster_bridge import (
@@ -58,6 +59,8 @@ from muster_bridge import (
     MessageContent,
     Person,
     RateLimited,
+    ThreadReplyEditInput,
+    ThreadReplyInput,
 )
 from muster_bridge.app import OPERATIONS
 from muster_bridge.problems import CLASS_STATUS, DECLARED
@@ -250,6 +253,14 @@ EXCHANGES = [
     Exchange("replyInThread", "404", "POST", REPLY, 404, REPLY_BODY, error=gone),
     Exchange("replyInThread", "429", "POST", REPLY, 429, REPLY_BODY, error=limited),
     Exchange("replyInThread", "500", "POST", REPLY, 500, REPLY_BODY, error=broken),
+    Exchange("editThreadReply", "200", "PATCH", EDIT_REPLY, 200, EDIT_REPLY_BODY),
+    Exchange("editThreadReply", "400", "PATCH", EDIT_REPLY, 400, "{}", invalid=True),
+    Exchange("editThreadReply", "401", "PATCH", EDIT_REPLY, 401, EDIT_REPLY_BODY, token="wrong"),
+    Exchange("editThreadReply", "403", "PATCH", EDIT_REPLY, 403, EDIT_REPLY_BODY, error=forbidden),
+    Exchange("editThreadReply", "404", "PATCH", EDIT_REPLY, 404, EDIT_REPLY_BODY, error=gone),
+    Exchange("editThreadReply", "404 edit window", "PATCH", EDIT_REPLY, 404, EDIT_REPLY_BODY, error=too_old),
+    Exchange("editThreadReply", "429", "PATCH", EDIT_REPLY, 429, EDIT_REPLY_BODY, error=limited),
+    Exchange("editThreadReply", "500", "PATCH", EDIT_REPLY, 500, EDIT_REPLY_BODY, error=broken),
     Exchange("checkChannel", "200", "POST", CHECK, 200),
     Exchange("checkChannel", "401", "POST", CHECK, 401, token="wrong"),
     Exchange("checkChannel", "403", "POST", CHECK, 403, error=forbidden),
@@ -382,10 +393,10 @@ def test_every_operation_has_an_exchange() -> None:
 @pytest.mark.parametrize("exchange", EXCHANGES, ids=[f"{e.op} {e.name}" for e in EXCHANGES])
 async def test_requests_and_answers_match_the_specification(make_bridge: MakeBridge, exchange: Exchange) -> None:
     store = FailingStore()
-    messenger = PageMessenger()
+    messenger = ReplyMessenger()
     gateway = FakeGateway()
     bridge = await make_bridge(
-        messenger=messenger, capabilities=page_capabilities(), store=store, roles=BOTH_ROLES, gateway=gateway
+        messenger=messenger, capabilities=profiles(), store=store, roles=BOTH_ROLES, gateway=gateway
     )
     if exchange.op == "answerEvent" and exchange.setup is None:
         await bridge.report_press("u1")
@@ -401,6 +412,43 @@ async def test_requests_and_answers_match_the_specification(make_bridge: MakeBri
     response = await bridge.call(exchange.method, exchange.path, token=exchange.token, key=key, body=exchange.body)
     assert response.status_code == exchange.status, response.text
     check_exchange(exchange.op, response, valid_request=not exchange.invalid and exchange.token == TOKEN_MAIN)
+
+
+@pytest.mark.parametrize(
+    ("op", "method", "path", "plain", "status"),
+    [
+        ("postMessage", "POST", POST, POST_BODY, 201),
+        ("editMessage", "PATCH", EDIT, EDIT_BODY, 200),
+        ("replyInThread", "POST", REPLY, REPLY_BODY, 201),
+        ("editThreadReply", "PATCH", EDIT_REPLY, EDIT_REPLY_BODY, 200),
+    ],
+)
+async def test_optional_projection_and_mandatory_envelope(
+    make_bridge: MakeBridge, op: str, method: str, path: str, plain: str, status: int
+) -> None:
+    bridge = await make_bridge(messenger=ReplyMessenger(), capabilities=profiles())
+    for key, blocks in (("valid", BLOCKS), ("damaged", DAMAGED)):
+        body = with_layout(plain, profile_layout(op, blocks))
+        response = await bridge.call(method, path, key=key, body=body)
+        assert response.status_code == status, response.text
+        value = bridge.messenger.calls[-1].payload
+        assert isinstance(value, MessageContent | ThreadReplyInput | ThreadReplyEditInput)
+        layout = value.structured_layout if isinstance(value, MessageContent) else value.layout
+        if blocks is BLOCKS:
+            check_exchange(op, response, valid_request=True)
+            assert layout is not None
+            assert [block.id for block in layout.blocks.root] == ["a", "b", "c"]
+        else:
+            with pytest.raises(InvalidRequestBody):
+                check_exchange(op, response, valid_request=True)
+            check_exchange(op, response, valid_request=False)
+            assert layout is None
+            assert value.body == "b"
+    invalid = with_layout(plain.replace('"body":"b",', ""), profile_layout(op, DAMAGED))
+    refused = await bridge.call(method, path, key="invalid", body=invalid)
+    problem_of(refused, 400, "invalid")
+    check_exchange(op, refused, valid_request=False)
+    assert len(bridge.messenger.calls) == 2
 
 
 def test_the_blocks_of_an_order_are_those_of_the_copy() -> None:
@@ -474,13 +522,13 @@ async def test_info_of_a_gateway_matches_the_specification(make_bridge: MakeBrid
 
 
 async def test_info_with_every_member_matches_the_specification(make_bridge: MakeBridge) -> None:
-    capabilities = page_capabilities()
+    capabilities = profiles()
     assert capabilities.buttons is not None
     capabilities.buttons.styles = list(ButtonStyle)
     capabilities.private_answers = [CapabilitiesPrivateAnswer.ephemeral, CapabilitiesPrivateAnswer.popup]
     capabilities.delete = CapabilitiesDelete(max_age_seconds=86400)
     bridge = await make_bridge(
-        messenger=PageMessenger(),
+        messenger=ReplyMessenger(),
         capabilities=capabilities,
         link_url_template="https://chat.example.org/bots/muster?start={token}",
         roles=BOTH_ROLES,

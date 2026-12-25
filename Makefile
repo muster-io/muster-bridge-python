@@ -12,17 +12,24 @@ BIN := bin
 
 MUSTER_SPEC_URL ?= https://raw.githubusercontent.com/muster-io/muster/master/api/bridge.yaml
 MUSTER_IMAGE ?= ghcr.io/muster-io/muster:edge
+PROFILE_CORPUS := $(dir $(MUSTER_SPEC_URL))testdata/profile-blocks/corpus.json
 ALLOWED_LICENSES := MIT;MIT-0;BSD-2-Clause;BSD-3-Clause;Apache-2.0;ISC;PSF-2.0;MPL-2.0
 MODELS := src/muster_bridge/models.py
 
 EXAMPLE_LISTEN := 127.0.0.1:18095
 PUSH_LISTEN := 127.0.0.1:18096
 CHECK_FLAGS := --token-file /token --channel alerts --forbidden-channel nobot --handle alice
+PROFILE_STEPS := structured_blocks edit_thread_reply
+ifeq ($(CHECKER_VERSION),0.2.5)
+PROFILE_STEPS :=
+endif
 STEPS := info channel_check post replayed_key buttons edit thread_reply thread_ref forbidden_channel user_lookup \
-	direct_message direct_message_page delete poll press push answer notification notification_acknowledged
+	direct_message direct_message_page $(PROFILE_STEPS) delete poll press push answer notification notification_acknowledged
 GATEWAY_SKIP := notification notification_acknowledged
 RUN1_SKIP := press push $(GATEWAY_SKIP)
-RUN2_SKIP := buttons user_lookup direct_message direct_message_page delete press push $(GATEWAY_SKIP)
+RUN2_SKIP := buttons user_lookup direct_message direct_message_page delete press push $(GATEWAY_SKIP) $(PROFILE_STEPS)
+BLOCKS_SKIP := $(filter-out structured_blocks,$(RUN2_SKIP))
+EDITOR_SKIP := $(filter-out edit_thread_reply,$(RUN2_SKIP))
 RUN1_PASS := $(filter-out $(RUN1_SKIP),$(STEPS))
 RUN2_PASS := $(filter-out $(RUN2_SKIP),$(STEPS))
 GATEWAY_FLAGS := --token-file /token --contact +10000000001
@@ -41,7 +48,7 @@ DATAMODEL_CODEGEN_FLAGS := --ignore-pyproject --input api/bridge.yaml --input-fi
 	--model-name-map '{"InfoEventDeliveryEnum":"InfoEventDelivery"}' \
 	--default-values '{"CapabilitiesButtons.styles":[],"MessagePosted.truncated":false,"MessagePosted.replayed":false,"MessageEdited.truncated":false,"ThreadReplyPosted.truncated":false,"ThreadReplyPosted.replayed":false,"DirectMessageSent.replayed":false,"AnswerShown.replayed":false}'
 
-.PHONY: help fmt lint test generate generate-check spec-check spec-sync licenses build ci conformance clean
+.PHONY: help fmt lint test test-corpus generate generate-check spec-check spec-sync licenses build ci conformance clean
 
 help: ## List the targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-z][a-z-]*:.*## / { printf "  %-16s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -63,6 +70,11 @@ test: ## Run the tests with the coverage gate of 90 % of the package's statement
 	$(RUN) coverage erase
 	$(RUN) coverage run -m pytest
 	$(RUN) coverage report
+
+test-corpus: ## Verify and replay the shared Bridge cases next to MUSTER_SPEC_URL
+	mkdir -p $(BIN)
+	$(CURL) -fsSL --retry 3 "$(PROFILE_CORPUS)" -o $(BIN)/profile-blocks.json
+	MUSTER_TEST_CORPUS=1 $(RUN) pytest -v tests/test_blocks.py::test_profile_corpus
 
 generate: ## Generate src/muster_bridge/models.py from api/bridge.yaml
 	$(RUN) datamodel-codegen $(DATAMODEL_CODEGEN_FLAGS)
@@ -115,9 +127,9 @@ build: ## Build the sdist and the wheel into dist/
 	rm -rf dist
 	$(UV) build --out-dir dist
 
-ci: lint generate-check spec-check licenses test build ## The checks of a pull request, locally (conformance runs in its own CI job)
+ci: lint generate-check spec-check licenses test test-corpus build ## The checks of a pull request, locally (conformance runs in its own CI job)
 
-conformance: ## Run muster bridge check from MUSTER_IMAGE against examples/memory_bridge.py three times and examples/gateway_bridge.py once (Linux, Docker)
+conformance: test-corpus ## Run muster bridge check from MUSTER_IMAGE against the memory and gateway examples (Linux, Docker)
 	@sh -c "$$CONFORMANCE_SH"
 
 clean: ## Remove bin/, dist/, .venv/, the caches and the coverage data
@@ -148,7 +160,7 @@ export HEADER_CHECK_SH
 
 # The conformance check: the built wheel, installed with pip into a fresh virtual environment beside the uvicorn of
 # uv.lock, runs examples/memory_bridge.py with python -I, so that it imports the installed package and not src/, against
-# muster bridge check of MUSTER_IMAGE, three times, every run with the steps it must pass and skip. Docker's host network
+# muster bridge check of MUSTER_IMAGE, every run with the steps it must pass and skip. Docker's host network
 # makes it Linux only.
 define CONFORMANCE_SH
 unset BRIDGE_FEATURES
@@ -320,7 +332,23 @@ else
 fi
 stop
 
-echo "== memory 3: every feature, interactive, the example pushing to the check's listener"
+echo "== memory 3: structured blocks without reply editing"
+if start memory-blocks env BRIDGE_FEATURES=thread_messages,structured_blocks "$$python" -I "$$example"; then
+	unattended memory-blocks "$(filter-out $(BLOCKS_SKIP),$(STEPS))" "$(BLOCKS_SKIP)"
+else
+	failed=1
+fi
+stop
+
+echo "== memory 4: reply editing without structured blocks"
+if start memory-editor env BRIDGE_FEATURES=thread_messages,edit_thread_replies "$$python" -I "$$example"; then
+	unattended memory-editor "$(filter-out $(EDITOR_SKIP),$(STEPS))" "$(EDITOR_SKIP)"
+else
+	failed=1
+fi
+stop
+
+echo "== memory 5: every feature, interactive, the example pushing to the check's listener"
 if start memory-interactive "$$python" -I "$$example" --push-url http://$(PUSH_LISTEN)/ \
 	--push-secret-file "$$dir/push-secret"; then
 	interactive memory-interactive
